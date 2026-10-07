@@ -1367,9 +1367,10 @@ function normBubbleValue(v, min, max, def) {
 function normBubble(b) {
   return {
     type: (b.type === 2) ? 2 : 1,          // 1 = speech, 2 = thought
+    size: normBubbleValue(b.size, 1, 100, 40), // width, % of the MAX width (50u = half page)
     x: normBubbleValue(b.x, 0, 100, 50),   // bottom-left corner, % of the page
     y: normBubbleValue(b.y, 0, 100, 50),
-    w: normBubbleValue(b.w, 0.1, 1000, 2), // the W:H ASPECT ratio (auto-fit)
+    w: normBubbleValue(b.w, 0.1, 1000, 2), // the W:H ASPECT ratio
     h: normBubbleValue(b.h, 0.1, 1000, 1),
     rotation: normBubbleValue(b.rotation, 0, 360, 0),
     stroke: normBubbleValue(b.stroke, 0.1, 100, 1),
@@ -1378,6 +1379,7 @@ function normBubble(b) {
       ? { kind: b.tail.kind, deg: normBubbleValue(b.tail.deg, 0, 360, 0) }
       : null,                                // null = NO tail (a plain ellipse)
     text: (typeof b.text === 'string') ? b.text : '',
+    orient: (b.orient === 'V') ? 'V' : 'H', // text orientation: H or V
   };
 }
 function normBubbles(input) {

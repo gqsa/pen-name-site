@@ -766,3 +766,132 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   /* The divider tracks the sections' width in landscape too. */
   .section-divider { width: min(1600px, 96vw); }
 }
+
+/* =============================================================== B17 ======
+   Substep 2 (revised per the owner's 15-point browser test) — the
+   speech-bubble editor:
+   • the preview overlay (bubbleView.js's closed-form fit, unit space).
+     Bubbles render ABOVE the caption bars (z-index: the .cap-bar stacking
+     context) and may overhang by up to a half radius (the model layer
+     clamps the centre), the owner's pt 12.
+   • the armed panel is a semi-transparent HOVER POPUP over the preview
+     header area — ABSOLUTE, so it steals zero layout space (the owner's
+     pt 4). Visible while armed AND (the Bubble button is hovered, the
+     popup is hovered, or a bubble was just armed — ~2.5 s grace).
+     EIGHT params: type → size → x/y → W:H → rotation → tail (dial) →
+     H/V → dialogue.
+   • a speech tail is ONE merged outline (white fill + black stroke, the
+     owner's pt 1); a thought bubble = a cloudy body + a tail of 3
+     tapering circles (pt 6). Tail angles are ABSOLUTE page space — the
+     tail never rotates with the bubble (pt 2).
+   • the armed bubble's × is a small trash bin (page space, top-right,
+     never rotating — pt 8).
+   • drop mode: a dashed ghost bubble follows the cursor over ANY page
+     (pt 14b).
+   • bubble dialogue is set in a comic face (pt 15).
+   The overlay box IS the image's visible box (.preview-thumb keeps its
+   element at the image's aspect — width/height auto + max constraints), so
+   inset:0 maps the "0 0 100 pageH" unit space 1:1 (no letterboxing). */
+
+/* The overlay: above the image AND above the caption bars; the wrapper
+   eats NO pointer (the figure's click/drag pass through the empty parts) —
+   each bubble's <g> is the interactive part. */
+.bubble-overlay { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+.bubble-overlay-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.bubble-shape { pointer-events: auto; cursor: move; }
+.bubble-shape--armed { cursor: default; }
+/* Body + tail: white field + black outline, ONE continuous line (a speech
+   tail's fill merges with the body's rim). */
+.bubble-body { fill: #fff; stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
+.bubble-tail { fill: #fff; stroke: #1a1a1a; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.bubble-tail-line { fill: none; stroke: #1a1a1a; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.bubble-tail-circle { fill: #fff; stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
+/* Comic dialogue (the owner's pt 15 — "this font is horrible for comics"). */
+.bubble-text {
+  font-family: "Comic Sans MS", "Comic Sans", "Chalkboard SE", "Marker Felt", "Segoe Print", cursive;
+  fill: #111; pointer-events: none; user-select: none;
+}
+/* The armed bubble's trash bin (page space, top-right — never rotates). */
+.bubble-bin { cursor: pointer; color: #1a1a1a; }
+.bubble-bin-bg { fill: rgba(255, 255, 255, .92); stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
+.bubble-bin:hover .bubble-bin-bg { fill: var(--accent); }
+.bubble-bin:hover { color: #fff; }
+/* The dropper's ghost (a dashed default-size bubble at the cursor). */
+.bubble-drop-ghost { fill: rgba(255, 255, 255, .25); stroke: var(--accent); stroke-dasharray: 4 3; }
+
+/* The armed panel — a semi-transparent HOVER POPUP over the preview header
+   area (the owner's pt 4): absolute, so the heading row + the scroller
+   never reflow when it appears. Wraps on narrow panes. */
+.comic-right { position: relative; }
+.bubble-panel {
+  position: absolute; top: 50px; left: 12px; z-index: 40;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  max-width: calc(100% - 24px);
+  padding: 10px 12px;
+  border: 1px solid var(--accent); border-radius: 10px;
+  background: rgba(13, 13, 13, .93);
+  backdrop-filter: blur(4px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+  font-size: 12px;
+}
+.bubble-panel-title { font-weight: 700; color: var(--ink); }
+.bubble-param {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 7px; border-radius: 6px;
+  border: 1px solid transparent;
+}
+/* The armed param (bubbleEdit.param) is highlighted + focused. */
+.bubble-param--armed { background: rgba(0, 0, 0, .35); border-color: var(--accent); }
+.bubble-param-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.bubble-param input[type="range"] { width: 78px; padding: 0; margin: 0; accent-color: var(--accent); }
+.bubble-param input[type="number"] {
+  width: 54px; margin: 0; padding: 3px 5px; font-size: 12px;
+  background: #1a1a1a; color: var(--ink);
+}
+.bubble-param--dialogue { flex: 1 1 240px; }
+.bubble-param--dialogue input[type="text"] { flex: 1; min-width: 140px; margin: 0; padding: 4px 8px; font-size: 12px; }
+.bubble-type-btn {
+  padding: 3px 9px; font-size: 11px; font-weight: 600;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.bubble-type-btn:hover { border-color: var(--accent); color: var(--accent); }
+.bubble-type-btn--on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bubble-remove-btn {
+  margin-left: auto; padding: 4px 11px; font-size: 11px; font-weight: 700;
+  border: 1px solid var(--accent); border-radius: 999px;
+  background: transparent; color: var(--accent); cursor: pointer;
+}
+.bubble-remove-btn:hover { background: var(--accent); color: #fff; }
+.bubble-panel-error { width: 100%; color: #ff9b9b; font-size: 11px; }
+
+/* The shared tail DIAL (math angles: 0° right, 90° up): face + inner ring +
+   the cardinal ticks + the arm/handle the owner drags. */
+.bubble-dial-wrap { display: inline-flex; align-items: center; gap: 5px; }
+.bubble-dial { cursor: crosshair; touch-action: none; }
+.bubble-dial-face { fill: #1a1a1a; stroke: var(--line); }
+.bubble-dial-ring { fill: none; stroke: var(--line); }
+.bubble-dial-tick { stroke: var(--muted); stroke-width: 2; }
+.bubble-dial-arm { stroke: var(--accent); stroke-width: 3; }
+.bubble-dial-handle { fill: var(--accent); stroke: #f2f2f2; stroke-width: 2; }
+
+/* The toolbar button (the heading row, left of the Delete pill). */
+.bubble-toolbar-btn {
+  padding: 3px 12px; font-size: 12px; font-weight: 700;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--card); color: var(--ink); cursor: pointer;
+}
+.bubble-toolbar-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.bubble-toolbar-btn:disabled { opacity: .45; cursor: default; }
+/* The dropper is ACTIVE (the owner's pt 14b: click any page to drop,
+   Esc / re-click / outside-click exits). */
+.bubble-toolbar-btn--on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bubble-toolbar-btn--on:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* The cross-page drag cue (a bubble dragged over this figure lands here on
+   release) — the cap cues' dashed family, but dashed (it's a bubble, not a
+   caption). */
+.preview-figure--bubble-target .preview-thumb {
+  box-shadow: 0 0 0 3px var(--accent);
+  outline: 2px dashed var(--accent); outline-offset: 4px;
+}

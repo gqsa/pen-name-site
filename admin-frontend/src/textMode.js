@@ -18,21 +18,22 @@
 //                        comic, and is lost when the text refreshes. Use it
 //                        for agent-generated prompts (danbooru / minimax h3)
 //                        that sit alongside the story.
-//   >> <type>; <x>/<y>; a SPEECH BUBBLE on this media page (B17 substep 1).
-//   <W:H>; <rot>;       The line sits IMMEDIATELY AFTER the [media N] marker,
-//   <stroke>; <tail>;   BEFORE the bottom captions; consecutive `>>` lines
-//   "<text>"            are multiple bubbles, in order. Fields: type
-//                        (1 = speech, 2 = thought); x/y = the bubble's
+//   >> <type>; <size>; a SPEECH BUBBLE on this media page (B17 substep 2).
+//   <x>/<y>; <W:H>;    The line sits IMMEDIATELY AFTER the [media N] marker,
+//   <rot>; <tail>;     BEFORE the bottom captions; consecutive `>>` lines
+//   <H/V>; "<text>"    are multiple bubbles, in order. Fields: type
+//                        (1 = speech, 2 = thought); size = the bubble's width
+//                        as % of the MAX width (1–100); x/y = the bubble's
 //                        bottom-left corner, % of the page; W:H = the aspect
-//                        ratio (the text auto-fits inside); rot = the whole
-//                        bubble's rotation, degrees; stroke = the outline
-//                        thickness, px; tail = EMPTY (no tail) | T<deg>
-//                        (points OUT at that angle, speaker on-page) |
-//                        C<deg> (cut-in, speaker off-page); text = the
-//                        dialogue, quoted — a `|` inside = a page break (the
-//                        reader paging is B8). A `>>` line ANYWHERE else —
-//                        or one that doesn't fully parse — is PROSE (never a
-//                        bubble; the fault-tolerance rule applies).
+//                        ratio; rot = the whole bubble's rotation, degrees;
+//                        tail = EMPTY (no tail) | T<deg> (points OUT at that
+//                        ABSOLUTE page-space angle) | C<deg> (thought tail,
+//                        same angle); H/V = the text orientation (H
+//                        horizontal, V vertical); text = the dialogue, quoted
+//                        — a `|` inside = a page break (the reader paging is
+//                        B8). A `>>` line ANYWHERE else — or one that doesn't
+//                        fully parse — is PROSE (never a bubble; the
+//                        fault-tolerance rule applies).
 //
 // Everything else the owner types is PROSE: it is preserved in the text pane
 // but is NOT part of the comic model, so applying never creates or deletes
@@ -48,13 +49,19 @@ const FENCE_RE = /^\s*---\s*$/
 const CAP_RE = /^>\s?(.*)$/
 const isBlank = (s) => s.trim() === ''
 
-// --- B17 substep 1 — the SPEECH-BUBBLE dialect (the `>>` line) --------------
+// --- B17 substep 2 — the SPEECH-BUBBLE dialect (the `>>` line) --------------
 // The canonical line (bubbleToLine's EXACT output — one space per field):
-//   >> <type>; <x>/<y>; <W:H>; <rotation>; <stroke>; <tail>; "<text>"
-//   >> 1; 100/100; 2:1; 15; 1; T270; "Hi"
+//   >> <type>; <size>; <x>/<y>; <W:H>; <rotation>; <tail>; <H/V>; "<text>"
+//   >> 1; 40; 100/100; 2:1; 15; T270; H; "Hi"
 // type is 1 or 2 ONLY (an other value is prose — unknown content is never a
 // bubble); the numeric fields accept any non-negative number (lenient — the
-// server clamps them); the tail is T<deg>, C<deg>, or EMPTY (no tail).
+// server clamps them); the tail is T<deg>, C<deg>, or EMPTY (no tail); the
+// tail's angle is an ABSOLUTE page-space angle (0° = right, 90° = up, CCW) —
+// it does NOT rotate with the bubble; H/V = the text orientation (H
+// horizontal — default, V vertical); text is ALWAYS the last field (quoted).
+// (stroke is wire-shape only — the dialect does not carry it; the parse
+// pins it to the server's default of 1, the only value the app can have,
+// so a parsed line is the EXACT wire object — key order and all.)
 //
 // HAZARD the claim loops guard against: `>> …` matches CAP_RE too
 // (^>\s?(.*)$ captures "> …"), so a `>>` line would otherwise be swallowed
@@ -64,36 +71,45 @@ const isBlank = (s) => s.trim() === ''
 const NUM = '\\d+(?:\\.\\d+)?'
 const BUBBLE_PREFIX_RE = /^>>/
 const BUBBLE_LINE_RE = new RegExp(
-  `^>>\\s*(1|2)\\s*;\\s*(${NUM})\\s*/\\s*(${NUM})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;`
-  + `\\s*(${NUM})\\s*;\\s*(${NUM})\\s*;\\s*(T${NUM}|C${NUM}|)\\s*;\\s*"(.*)"\\s*$`
+  `^>>\\s*(1|2)\\s*;\\s*(${NUM})\\s*;\\s*(${NUM})\\s*/\\s*(${NUM})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;`
+  + `\\s*(${NUM})\\s*;\\s*(T${NUM}|C${NUM}|)\\s*;\\s*(H|V)\\s*;\\s*"(.*)"\\s*$`
 )
 
 // lineToBubble(line) → the parsed bubble object, or null when the line does
 // not FULLY match the dialect (null = "not a bubble" — the caller treats the
-// line as prose; it never creates or deletes anything).
+// line as prose; it never creates or deletes anything). The key order is the
+// WIRE shape (server.js normBubble, lock-step): type,size,x,y,w,h,rotation,
+// stroke,tail,text,orient — so applyDoc's JSON.stringify diff compares like
+// with like (the dialect cannot express stroke; the app only ever has the
+// server default of 1, which the parse pins).
 export function lineToBubble(line) {
   const m = String(line).match(BUBBLE_LINE_RE)
   if (!m) return null
   const tail = m[8]
   return {
     type: Number(m[1]),
-    x: Number(m[2]),
-    y: Number(m[3]),
-    w: Number(m[4]),
-    h: Number(m[5]),
-    rotation: Number(m[6]),
-    stroke: Number(m[7]),
+    size: Number(m[2]),
+    x: Number(m[3]),
+    y: Number(m[4]),
+    w: Number(m[5]),
+    h: Number(m[6]),
+    rotation: Number(m[7]),
+    stroke: 1,
     tail: tail ? { kind: tail[0], deg: Number(tail.slice(1)) } : null,
-    text: m[9],
+    text: m[10],
+    orient: m[9],
   }
 }
 
 // bubbleToLine(bubble) → the canonical `>>` line (the tail field is EMPTY
-// for a no-tail bubble: `…; 1; ; "Hi"`).
+// for a no-tail bubble: `…; 15; ; H; "Hi"`).
 export function bubbleToLine(bubble) {
   const tail = bubble.tail ? `${bubble.tail.kind}${bubble.tail.deg}` : ''
-  return `>> ${bubble.type}; ${bubble.x}/${bubble.y}; ${bubble.w}:${bubble.h}; `
-    + `${bubble.rotation}; ${bubble.stroke}; ${tail}; "${bubble.text}"`
+  const orient = (bubble.orient === 'V') ? 'V' : 'H'
+  const size = (bubble.size != null && Number.isFinite(Number(bubble.size)))
+    ? Number(bubble.size) : 40
+  return `>> ${bubble.type}; ${size}; ${bubble.x}/${bubble.y}; `
+    + `${bubble.w}:${bubble.h}; ${bubble.rotation}; ${tail}; ${orient}; "${bubble.text}"`
 }
 
 // --- B18 round 6 — COMMENT-OUT PUNCTUATION ----------------------------------
