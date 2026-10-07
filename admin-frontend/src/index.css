@@ -162,7 +162,9 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
 /* Step 11 — the split fills the remaining body height and both panes
    stretch to its full height (was align-items: flex-start), so the two
    windows inside can flex-fill vertically. */
-.comic-split { display: flex; gap: 24px; align-items: stretch; flex: 1 1 auto; min-height: 0; }
+/* position: relative — the armed bubble panel (absolute) anchors to the SPLIT
+   so it pops over the comic area (left pane) and never blocks the preview. */
+.comic-split { display: flex; gap: 24px; align-items: stretch; flex: 1 1 auto; min-height: 0; position: relative; }
 .comic-split > * { flex: 1; min-width: 0; }
 /* Step 11 — the panes are flex columns: their fixed header content (the
    select / new-comic row / dropzone on the left, the Preview heading +
@@ -312,10 +314,19 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
    FAILED-save cue keeps the block style (it stays beside the box it
    belongs to). */
 .preview-heading .caption-status { display: inline-block; margin: 0 0 0 10px; vertical-align: middle; font-size: 12px; }
-/* B18 round 6, issue 6a — the Preview heading row is a flex line so the
-   Delete pill (`.pages-delete-btn`, `margin-left: auto`) sits top-RIGHT, on
-   the same line as "active page only", visible in BOTH modes. */
-.preview-heading { display: flex; align-items: center; gap: 8px; }
+/* Owner pt 1 — the Preview heading row is a 3-column grid (1fr auto 1fr):
+   the Bubble button sits LEFT, "Preview" is CENTRED over the preview pane,
+   and "active page only" + Delete sit RIGHT. The two 1fr columns are equal,
+   so the centre column (the title) is exactly centred. */
+.preview-heading { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; }
+.preview-heading-side { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.preview-heading-left { justify-self: start; }
+.preview-heading-right { justify-self: end; justify-content: flex-end; }
+/* `.pages-delete-btn` carries a global `margin-left: auto` (its old flex-row
+   home); in the right group that would split the row, so zero it and let the
+   group's `justify-content: flex-end` right-align [active page only][Delete]. */
+.preview-heading-right .pages-delete-btn { margin-left: 0; }
+.preview-title { text-align: center; white-space: nowrap; }
 
 /* Step 12.5a — the delete affordances (replaces the Step-12 text button):
    a hover trash bin on each PREVIEW page (top-right, slight overhang), on
@@ -758,6 +769,10 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   .comic-editor { max-width: min(1600px, 96vw); }
   .comic-split .comic-left { flex: 1 1 0; }
   .comic-split .comic-right { flex: 1.4 1 0; }
+  /* The armed panel stays over the (now narrower) left pane — at 1:1.4 the
+     left pane is (100%-gap)·1/2.4 ≈ 41.67% of the split, so cap it there to
+     keep it clear of the preview. */
+  .bubble-panel { max-width: calc(41.67% - 10px); }
   .preview-thumb { max-height: 70vh; }
   /* Media: the SAME width as the other two editors — the item cards use the
      room, and the previews grow a little. */
@@ -818,15 +833,28 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
 .bubble-bin:hover { color: #fff; }
 /* The dropper's ghost (a dashed default-size bubble at the cursor). */
 .bubble-drop-ghost { fill: rgba(255, 255, 255, .25); stroke: var(--accent); stroke-dasharray: 4 3; }
+/* Owner pt 3 — the drop-mode HIT TARGET (a full-page SVG rect, rendered only
+   while drop mode is on). The overlay itself is pointer-events:none, so it is
+   invisible to elementsFromPoint; this rect (pointer-events:all) is the hit
+   target that makes a click ANYWHERE on the page drop a bubble. The crosshair
+   cursor signals drop mode (the owner's suggestion). */
+.bubble-drop-hit { pointer-events: all; cursor: crosshair; }
+/* Owner pt 9 — the GRABBABLE-STROKE hover: a RED outline (the owner: "red
+   stroke + two-headed directional arrow"). The directional cursor itself is
+   set inline on the <g> (resizeDir → resizeCursor: n/s/e/w/ne/nw/se/sw). */
+.bubble-shape--hover-resize .bubble-body,
+.bubble-shape--hover-resize .bubble-tail { stroke: #e11d1d; }
 
-/* The armed panel — a semi-transparent HOVER POPUP over the preview header
-   area (the owner's pt 4): absolute, so the heading row + the scroller
-   never reflow when it appears. Wraps on narrow panes. */
-.comic-right { position: relative; }
+/* The armed panel — a semi-transparent HOVER POPUP over the COMIC AREA (the
+   left pane; the owner's pt 1 — "something shouldn't visually block a preview
+   window, which literally exists to be seen"): absolute against `.comic-split`
+   (its only positioned ancestor), so it pops over the comic area, never the
+   preview. max-width = the left pane's width (both panes flex:1). Wraps on
+   narrow panes. */
 .bubble-panel {
   position: absolute; top: 50px; left: 12px; z-index: 40;
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
-  max-width: calc(100% - 24px);
+  max-width: calc(50% - 12px);
   padding: 10px 12px;
   border: 1px solid var(--accent); border-radius: 10px;
   background: rgba(13, 13, 13, .93);

@@ -12,8 +12,35 @@ import { comicToMarkdown, markdownToBlocks, buildTargetDoc, toPlainText } from '
 // b17.md's substep 2 DESIGN block (the source of truth for this step).
 import {
   DEFAULT_BUBBLE, clampBubble, fitBubble, tailGeom, cloudPath,
-  pointInStrokeBand, sizeFromDist, radiusFromSize,
+  pointInStrokeBand, radiusFromSize,
 } from './bubbleView.js'
+
+// B17 owner pt 9 — the two-headed DIRECTIONAL resize cursor (Windows style):
+// the pointer's bearing from the bubble's center picks the nearest of the 8
+// compass points, which maps to one of the 4 two-headed cursors. (Screen y is
+// DOWN, so positive angles tilt toward the south.)
+function resizeDir(ux, uy, cx, cy) {
+  const angle = Math.atan2(uy - cy, ux - cx)
+  const deg = (angle * 180) / Math.PI
+  const dirAngles = { e: 0, se: 45, s: 90, sw: 135, w: 180, nw: -135, n: -90, ne: -45 }
+  let best = 'e'
+  let bestDiff = Infinity
+  for (const [dir, a] of Object.entries(dirAngles)) {
+    let diff = Math.abs(deg - a)
+    if (diff > 180) diff = 360 - diff
+    if (diff < bestDiff) { bestDiff = diff; best = dir }
+  }
+  return best
+}
+function resizeCursor(dir) {
+  switch (dir) {
+    case 'n': case 's': return 'ns-resize'
+    case 'e': case 'w': return 'ew-resize'
+    case 'ne': case 'sw': return 'nesw-resize'
+    case 'nw': case 'se': return 'nwse-resize'
+    default: return 'pointer'
+  }
+}
 
 // B2.5 — the comic editor — shell + dropzone/upload + drag-reorder + caption auto-save.
 //
@@ -624,6 +651,11 @@ export default function ComicEditor({
   const bubbleDragRef = useRef(null)
   const bubbleDragMovedRef = useRef(false)  // suppress the arm-click after a real drag
   const dialDragRef = useRef(false)         // the tail dial's live drag
+  // Owner pt 9 — hover over the GRABBABLE STROKE → red stroke + the
+  // two-headed directional resize cursor (Windows style, nearest of 8).
+  // { pageId, index, dir } where dir ∈ n/s/e/w/ne/nw/se/sw; null when the
+  // pointer is off the stroke (interior or outside).
+  const [bubbleHover, setBubbleHover] = useState(null)
   // The overlay renders in unit space "0 0 100 pageH" where pageH = the
   // image's natural aspect in those units (pageId → { w, h }, read on img
   // load); 150 (2:3) until it arrives.
@@ -632,7 +664,7 @@ export default function ComicEditor({
   useEffect(() => { pageDimsRef.current = pageDims }, [pageDims])
   // The panel's fields (Tab lands on the armed param's first field; the W
   // number's Enter arms H; the dialogue's Enter commits).
-  const bubbleParamRefs = useRef({})    // param (0..5) → first focusable field
+  const bubbleParamRefs = useRef({})    // param (0..8) → first focusable field
   const bubbleWRef = useRef(null)
   const bubbleHRef = useRef(null)
   // Bound at render to the latest patchArmed (the house pattern — the dial
@@ -648,17 +680,10 @@ export default function ComicEditor({
   const [dropGhost, setDropGhost] = useState(null)   // { pageId, ux, uy }
   const bubbleDropRef = useRef(false)
   useEffect(() => { bubbleDropRef.current = bubbleDropMode }, [bubbleDropMode])
-  // B17 substep 2 (revised, pt 4) — the armed panel is a semi-transparent
-  // HOVER POPUP (absolute → zero layout shift) over the preview heading
-  // area: visible while armed AND (the Bubble button is hovered OR the
-  // popup is hovered OR a bubble was just armed, ~2.5 s grace).
-  const [bubbleBtnHover, setBubbleBtnHover] = useState(false)
-  const [bubblePopupHover, setBubblePopupHover] = useState(false)
-  const [bubbleJustPlaced, setBubbleJustPlaced] = useState(false)
-  const justPlacedTimerRef = useRef(null)
-  useEffect(() => () => {
-    if (justPlacedTimerRef.current) clearTimeout(justPlacedTimerRef.current)
-  }, [])
+  // B17 substep 2 (revised, owner pt 2) — the armed panel is visible ONLY
+  // while a bubble is armed (a drop ARMS the bubble). The old hover/grace
+  // popup logic is GONE: the owner's revision rejected a hover popup that
+  // could sit over the preview and hide it (the preview "exists to be seen").
 
   // B18 round 5c, issue 4 — the caret offset the armed caption/caption-page
   // textarea should land on (captured from the arming CLICK — the character the
@@ -2911,20 +2936,9 @@ export default function ComicEditor({
     if (pageId != null) commitBubbles(pageId)
   }, [commitBubbles])
 
-  // B17 substep 2 (revised, pt 4) — while the owner is working with a
-  // freshly-armed bubble, keep the hover popup open for ~2.5 s even if the
-  // mouse has already left the button (the popup IS the editor's home;
-  // closing it on mouse-out would hide the fields mid-edit).
-  const markJustPlaced = useCallback(() => {
-    setBubbleJustPlaced(true)
-    if (justPlacedTimerRef.current) clearTimeout(justPlacedTimerRef.current)
-    justPlacedTimerRef.current = setTimeout(() => setBubbleJustPlaced(false), 2500)
-  }, [])
-
   const armBubble = useCallback((pageId, index, param = 0) => {
     setBubbleEdit({ pageId, index, param })
-    markJustPlaced()
-  }, [markJustPlaced])
+  }, [])
 
   // Arm a param by FOCUSING into it (a click anywhere in a group's fields).
   // The click flag tells the focus effect "the user aimed at a SPECIFIC
@@ -2983,9 +2997,15 @@ export default function ComicEditor({
   // B17 substep 2 (revised, pt 14b) — the DROPPER's drop: append the default
   // bubble (size 40 — the owner's "2–3× larger" default) with its CENTER at
   // the pointer's point (ux, uy) on pageId; the anchor (bottom-left)
-  // re-derives, half-radius clamped exactly like fitBubble does. A drop does
-  // NOT arm (multiple drops stay possible) and does NOT steal focus.
+  // re-derives, half-radius clamped exactly like fitBubble does. A drop ARMS
+  // the new bubble (param 8, dialogue) so the user can type immediately
+  // (owner pt 2/3 — "drop and type"); any previously-armed bubble is
+  // committed first (its edits are saved). Drop mode STAYS on (click
+  // repeatedly to add bubbles anywhere until Esc / click off / re-click).
   const dropBubbleAt = useCallback((pageId, ux, uy) => {
+    // Commit any armed bubble first (its edits are saved before we move on).
+    const armed = bubbleEditRef.current
+    if (armed) disarmBubble(armed.pageId)
     const page = findPage(pageId)
     if (!page) return
     const pageH = pageHFor(pageId)
@@ -2997,20 +3017,28 @@ export default function ComicEditor({
     const y = Math.round(Math.min(100, Math.max(0, (1 - (cy + ry) / pageH) * 100)) * 10) / 10
     const bubble = { ...DEFAULT_BUBBLE, x, y }
     const cur = page.bubbles || []
+    const newIdx = cur.length
     const next = [...cur, bubble]
     setPages(prev => prev.map(pg => (pg.id === pageId ? { ...pg, bubbles: next } : pg)))
     if (!(pageId in bubbleBurstRef.current)) bubbleBurstRef.current[pageId] = beginAction()
     guardPreviewEdit(() => saveBubbles(pageId, next))
+    // Arm the new bubble (param 8, dialogue) and force the focus effect to
+    // focus it (the "drop and type" flow).
+    bubbleClickArmRef.current = false
+    bubblePrevParamRef.current = null
+    armBubble(pageId, newIdx, 8)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findPage, pageHFor, saveBubbles, guardPreviewEdit, setPages])
+  }, [findPage, pageHFor, saveBubbles, guardPreviewEdit, setPages, disarmBubble, armBubble, bubbleEditRef])
 
-  // Exit drop mode (Esc / the button's re-click / a click away). Dropping
-  // already saved per bubble (dropBubbleAt), so there is nothing to commit
-  // here — just clear the ghost.
+  // Exit drop mode (Esc / the button's re-click / a click away). A drop ARMS
+  // the bubble (dropBubbleAt), so on exit we commit any armed bubble (its
+  // edits are saved) before clearing the ghost.
   const exitDropMode = useCallback(() => {
+    const armed = bubbleEditRef.current
+    if (armed) disarmBubble(armed.pageId)
     setBubbleDropMode(false)
     setDropGhost(null)
-  }, [])
+  }, [disarmBubble, bubbleEditRef])
 
   // The toolbar button (pt 14b): ALWAYS "Bubble", ALWAYS visible — it
   // toggles drop mode. (The old add-at-centre + "Click a bubble" relabel +
@@ -3131,6 +3159,17 @@ export default function ComicEditor({
     // STROKE band → resize; INTERIOR → move (pt 3: "stroke-drag = resize,
     // interior drag = move").
     const mode = pointInStrokeBand(ux, uy, b, geo) ? 'resize' : 'move'
+    // Owner pt 9 — the FIXED reference for a resize drag, captured ONCE here
+    // (the owner: "glitchy and flickery (anchored to a size)… smoothly grow/
+    // contract along the drag direction"). The old code re-derived the
+    // center/rim from the CURRENT bubble on every move; because the anchor
+    // (x/y) stays fixed while the size changes, the center drifts, the
+    // pointer's distance shifts, the size re-computes, the center drifts
+    // again → oscillation. Capturing center0/startDist/startSize once and
+    // scaling by the ratio (dist/startDist) removes the feedback loop.
+    const center0 = { cx: geo.cx, cy: geo.cy }
+    const startDist = Math.hypot(ux - geo.cx, uy - geo.cy)
+    const startSize = b.size || DEFAULT_BUBBLE.size
     bubbleDragRef.current = {
       pointerId: e.pointerId,
       pageId, index,
@@ -3140,15 +3179,47 @@ export default function ComicEditor({
       mode,
       moved: false,
       affected: new Set([pageId]),
+      center0, startDist, startSize,
     }
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* degrades to a hover drag */ }
     e.preventDefault()   // no text selection / image-drag default
     e.stopPropagation()  // the figure's click (active-page) must not fire
   }, [picking, findPage, pageHFor])
 
-  const onBubblePointerMove = useCallback((e) => {
+  // Owner pt 9 — HOVER over the bubble: while NOT dragging, track whether the
+  // pointer is on the GRABBABLE STROKE (the resize band) and, if so, the
+  // two-headed directional cursor (red stroke + n/s/e/w/ne/nw/se/sw). The
+  // pointer's bearing from the center picks the nearest of the 8.
+  const onBubbleHoverMove = useCallback((e, pageId, index) => {
+    const page = findPage(pageId)
+    const b = page ? (page.bubbles || [])[index] : null
+    if (!b) return
+    const overlay = e.currentTarget.closest('.bubble-overlay')
+    if (!overlay) return
+    const rect = overlay.getBoundingClientRect()
+    if (!rect.width || !rect.height) return
+    const pageH = pageHFor(pageId)
+    const geo = fitBubble(b, 100, pageH)
+    const ux = ((e.clientX - rect.left) / rect.width) * 100
+    const uy = ((e.clientY - rect.top) / rect.height) * pageH
+    if (pointInStrokeBand(ux, uy, b, geo)) {
+      setBubbleHover({ pageId, index, dir: resizeDir(ux, uy, geo.cx, geo.cy) })
+    } else {
+      setBubbleHover(h => (h && h.pageId === pageId && h.index === index ? null : h))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findPage, pageHFor])
+
+  const onBubbleHoverLeave = useCallback((pageId, index) => {
+    setBubbleHover(h => (h && h.pageId === pageId && h.index === index ? null : h))
+  }, [])
+
+  const onBubblePointerMove = useCallback((e, pageId, index) => {
     const d = bubbleDragRef.current
-    if (!d || d.pointerId !== e.pointerId) return
+    if (!d || d.pointerId !== e.pointerId) {
+      onBubbleHoverMove(e, pageId, index)   // not dragging → hover (pt 9)
+      return
+    }
     if (!d.moved) {
       if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 4) return
       d.moved = true
@@ -3164,20 +3235,19 @@ export default function ComicEditor({
       const page = findPage(d.pageId)
       const b0 = page ? (page.bubbles || [])[d.index] : null
       if (!b0) return
-      const g0 = fitBubble(b0, 100, d.pageH)
-      const dxp = ux - g0.cx
-      const dyp = uy - g0.cy
-      const dist = Math.hypot(dxp, dyp)
-      if (dist < 0.5) return
-      // φ = the pointer's direction in the bubble's UN-ROTATED ellipse frame
-      // (the rim formula lives there); s(φ) = the rim distance in that dir.
-      const th = ((Number(b0.rotation) || 0) * Math.PI) / 180
-      const phi = Math.atan2(-dyp, dxp) - th
-      const s = (g0.rx * g0.ry) /
-        Math.sqrt(Math.pow(g0.ry * Math.cos(phi), 2) + Math.pow(g0.rx * Math.sin(phi), 2))
-      const k = s > 0.01 ? dist / s : 1
+      // Owner pt 9 — FIXED-reference scaling. center0/startDist/startSize were
+      // captured ONCE at pointerdown and never change; the size is
+      // startSize × (dist / startDist) where dist is the pointer's distance
+      // from the FIXED center0. The old code re-derived the center/rim from
+      // the CURRENT bubble every move — but the anchor (x/y) stays fixed while
+      // the size changes, so the center drifts, the distance shifts, the size
+      // re-computes, the center drifts again → the oscillation the owner saw.
+      // A single invariant reference removes the feedback loop → smooth.
+      const dist = Math.hypot(ux - d.center0.cx, uy - d.center0.cy)
+      if (dist < 0.5 || d.startDist < 0.5) return
+      const k = dist / d.startDist
       const size = Math.min(100, Math.max(1,
-        Math.round((b0.size || DEFAULT_BUBBLE.size) * k * 10) / 10))
+        Math.round(d.startSize * k * 10) / 10))
       if (size === (b0.size || DEFAULT_BUBBLE.size)) return
       const next = (page.bubbles || []).map((bb, i) =>
         (i === d.index ? clampBubble({ ...bb, size }) : bb))
@@ -3234,7 +3304,7 @@ export default function ComicEditor({
       return { ...pg, bubbles: a.map((bb, i) => (i === d.index ? { ...bb, x, y } : bb)) }
     }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findPage, setPages, applyBubbles])
+  }, [findPage, setPages, applyBubbles, onBubbleHoverMove])
 
   const onBubblePointerUp = useCallback((e) => {
     const d = bubbleDragRef.current
@@ -3265,7 +3335,7 @@ export default function ComicEditor({
     // 2026-09-27 user fix (pt 14b) — clicking an EXISTING bubble = TYPING
     // mode: arm straight on the dialogue param (the old "arm param 0" made
     // the owner hunt for the text field; the panel opens on the text).
-    armBubble(pageId, index, 7)
+    armBubble(pageId, index, 8)
   }, [armBubble])
 
   // --- the tail DIAL ----------------------------------------------------------
@@ -3328,17 +3398,12 @@ export default function ComicEditor({
         e.preventDefault()
         e.stopPropagation()
         const p = bubbleEdit.param
-        if (e.shiftKey) {
-          if (p > 0) {
-            setBubbleEdit(b => (b ? { ...b, param: p - 1 } : b))
-            bubbleFocusParam(p - 1)
-          }
-        } else if (p < 7) {
-          setBubbleEdit(b => (b ? { ...b, param: p + 1 } : b))
-          bubbleFocusParam(p + 1)
-        } else {
-          disarmBubble(bubbleEdit.pageId)   // Tab on the dialogue = commit
-        }
+        // B17 owner pt 4 — Tab WRAPS all nine params (0..8) in both
+        // directions (dialogue → type, type → dialogue); commit happens on
+        // Esc / Enter / click-away, NOT on Tab.
+        const np = e.shiftKey ? (p > 0 ? p - 1 : 8) : (p < 8 ? p + 1 : 0)
+        setBubbleEdit(b => (b ? { ...b, param: np } : b))
+        bubbleFocusParam(np)
         return
       }
       if (e.key === 'Escape') {
@@ -3356,7 +3421,7 @@ export default function ComicEditor({
           e.preventDefault()
           e.stopPropagation()
           if (patchArmedRef.current) patchArmedRef.current({ type: v })
-        } else if (bubbleEdit.param === 6) {
+        } else if (bubbleEdit.param === 7) {
           e.preventDefault()
           e.stopPropagation()
           if (patchArmedRef.current) patchArmedRef.current({ orient: v === 1 ? 'H' : 'V' })
@@ -3388,13 +3453,14 @@ export default function ComicEditor({
   useEffect(() => {
     if (!bubbleEdit) return undefined
     const onDocMouseDown = (e) => {
+      if (bubbleDropRef.current) return  // the dropper owns clicks (owner pt 3)
       const t = e.target
       if (t instanceof Element && t.closest('.bubble-panel, .bubble-overlay, .bubble-toolbar-btn')) return
       disarmBubble(bubbleEdit.pageId)
     }
     document.addEventListener('mousedown', onDocMouseDown, true)
     return () => document.removeEventListener('mousedown', onDocMouseDown, true)
-  }, [bubbleEdit, disarmBubble])
+  }, [bubbleEdit, disarmBubble, bubbleDropRef])
 
   // A comic switch must not leak the PREVIOUS comic's armed editor or a
   // pending debounce: flush + disarm (the caption session's selectedId effect
@@ -5035,116 +5101,102 @@ export default function ComicEditor({
             The toggle switches between ALL pages and the ACTIVE page only. */}
         <div className="comic-right">
           <h3 className="preview-heading" style={{ margin: '18px 0 8px' }}>
-            Preview
-            <button
-              type="button"
-              className={'preview-toggle' + (previewMode === 'active' ? ' preview-toggle--on' : '')}
-              aria-pressed={previewMode === 'active'}
-              title="Show only the active page (off = all pages, scrollable)"
-              onClick={() => {
-                const next = previewMode === 'all' ? 'active' : 'all'
-                // Coming back to ALL pages: keep the active page in focus — the
-                // post-render effect (deps include previewMode) centres it once
-                // every figure is back in the window. Without this flag the
-                // window would reopen at the top (page 1).
-                if (next === 'all') scrollActiveRef.current = true
-                setPreviewMode(next)
-              }}
-            >
-              active page only
-            </button>
-            {/* 2026-09-27 user tweak — the transient save cues (Saving… /
-                Caption saved) live here, next to the toggle, instead of under
-                the caption box; 'Caption saved' auto-hides after ~3 s (the
-                effect sits with the caption-save state). Only a FAILED save
-                stays under the box. */}
-            {captionSave === 'saving' ? (
-              <span className="caption-status muted" role="status">
-                Saving caption…
-              </span>
-            ) : null}
-            {captionSave === 'saved' ? (
-              <span className="caption-status muted" role="status">
-                Caption saved
-              </span>
-            ) : null}
-            {/* B17 substep 2 (revised, pt 14b) — the "Bubble" button:
-                ALWAYS visible (the old hide-while-armed + relabel-to-"Click a
-                bubble" caused the layout jump + confusion), ALWAYS labelled
-                "Bubble". It toggles the DROPPER: the ghost follows the
-                cursor, a click on ANY media page drops a default bubble
-                (multiple allowed; Esc / re-click exits). Clicking an
-                EXISTING bubble in the preview arms it in typing mode.
-                Disabled only when NO page has an image (or while picking). */}
-            {activePage ? (
+            {/* Owner pt 1 — toolbar row L→R: Bubble (left), Preview (centred
+                over the preview), "active page only", Delete (right). A
+                3-column grid (1fr auto 1fr) centres "Preview" exactly over the
+                preview pane; the armed panel pops over the comic area (left),
+                never blocking the preview. */}
+            <span className="preview-heading-side preview-heading-left">
+              {/* B17 substep 2 (revised, pt 14b) — the "Bubble" button:
+                  ALWAYS visible, ALWAYS labelled "Bubble". Toggles the
+                  DROPPER (a click on ANY media page drops a default bubble;
+                  multiple allowed; Esc / re-click exits). Clicking an
+                  EXISTING bubble in the preview arms it in typing mode.
+                  Disabled only when NO page has an image (or while picking). */}
+              {activePage ? (
+                <button
+                  type="button"
+                  className={'bubble-toolbar-btn' + (bubbleDropMode ? ' bubble-toolbar-btn--on' : '')}
+                  disabled={!pages.some(pg => pg.file_path) || picking}
+                  aria-pressed={bubbleDropMode}
+                  title={bubbleDropMode
+                    ? 'Bubble drop mode ON — click a page to drop a bubble (Esc or this button exits)'
+                    : 'Bubble drop mode — move over a page and click to place a bubble (multiple allowed); click a bubble to edit its text'}
+                  onMouseEnter={() => setBubbleBtnHover(true)}
+                  onMouseLeave={() => setBubbleBtnHover(false)}
+                  onClick={() => toggleDropMode()}
+                >
+                  Bubble
+                </button>
+              ) : null}
+            </span>
+            <span className="preview-title">Preview</span>
+            <span className="preview-heading-side preview-heading-right">
               <button
                 type="button"
-                className={'bubble-toolbar-btn' + (bubbleDropMode ? ' bubble-toolbar-btn--on' : '')}
-                disabled={!pages.some(pg => pg.file_path) || picking}
-                aria-pressed={bubbleDropMode}
-                title={bubbleDropMode
-                  ? 'Bubble drop mode ON — click a page to drop a bubble (Esc or this button exits)'
-                  : 'Bubble drop mode — move over a page and click to place a bubble (multiple allowed); click a bubble to edit its text'}
-                onMouseEnter={() => setBubbleBtnHover(true)}
-                onMouseLeave={() => setBubbleBtnHover(false)}
-                onClick={() => toggleDropMode()}
+                className={'preview-toggle' + (previewMode === 'active' ? ' preview-toggle--on' : '')}
+                aria-pressed={previewMode === 'active'}
+                title="Show only the active page (off = all pages, scrollable)"
+                onClick={() => {
+                  const next = previewMode === 'all' ? 'active' : 'all'
+                  // Coming back to ALL pages: keep the active page in focus —
+                  // the post-render effect (deps include previewMode) centres
+                  // it once every figure is back in the window.
+                  if (next === 'all') scrollActiveRef.current = true
+                  setPreviewMode(next)
+                }}
               >
-                Bubble
+                active page only
               </button>
-            ) : null}
-            {/* The save cues sit to the RIGHT of the button (2026-09-27 user
-                fix, pt 14a — before they sat LEFT of it and the row reflowed
-                the button when a cue appeared). Same 3 s fade as captions. */}
-            {bubbleSave === 'saving' ? (
-              <span className="caption-status muted" role="status">
-                Saving bubble…
-              </span>
-            ) : null}
-            {bubbleSave === 'saved' ? (
-              <span className="caption-status muted" role="status">
-                Bubble saved
-              </span>
-            ) : null}
-            {bubbleSave === 'error' ? (
-              <span className="caption-status caption-status--error" role="alert">
-                {bubbleError || 'Bubble save failed'}
-              </span>
-            ) : null}
-            {/* B18 round 6, issue 6a — the Delete pill, moved from the old
-                pages heading to the PREVIEW heading's top-right, on the SAME
-                line as "active page only". Visible in BOTH modes; deletes the
-                whole selection (the active page alone when there is none).
-                The Delete key does the same. */}
-            <button
-              type="button"
-              className="pages-delete-btn preview-delete-btn"
-              title={deleteCount > 1
-                ? `Delete the ${deleteCount} selected pages (the Delete key does the same)`
-                : 'Delete the active page (the Delete key does the same)'}
-              disabled={selectedPages.length === 0 || deleting}
-              onClick={() => deleteSelection()}
-            >
-              <PageBinIcon />
-              {deleteCount > 1 ? `Delete ${deleteCount}` : 'Delete'}
-            </button>
+              {/* B18 round 6, issue 6a — the Delete pill: top-right, on the
+                  SAME line as "active page only". Visible in BOTH modes;
+                  deletes the whole selection (the active page alone when
+                  there is none). The Delete key does the same. */}
+              <button
+                type="button"
+                className="pages-delete-btn preview-delete-btn"
+                title={deleteCount > 1
+                  ? `Delete the ${deleteCount} selected pages (the Delete key does the same)`
+                  : 'Delete the active page (the Delete key does the same)'}
+                disabled={selectedPages.length === 0 || deleting}
+                onClick={() => deleteSelection()}
+              >
+                <PageBinIcon />
+                {deleteCount > 1 ? `Delete ${deleteCount}` : 'Delete'}
+              </button>
+              {/* 2026-09-27 user tweak — the transient save cues (Saving… /
+                  saved) live at the far right; 'saved' auto-hides after ~3 s.
+                  Only a FAILED save stays. */}
+              {captionSave === 'saving' ? (
+                <span className="caption-status muted" role="status">Saving caption…</span>
+              ) : null}
+              {captionSave === 'saved' ? (
+                <span className="caption-status muted" role="status">Caption saved</span>
+              ) : null}
+              {bubbleSave === 'saving' ? (
+                <span className="caption-status muted" role="status">Saving bubble…</span>
+              ) : null}
+              {bubbleSave === 'saved' ? (
+                <span className="caption-status muted" role="status">Bubble saved</span>
+              ) : null}
+              {bubbleSave === 'error' ? (
+                <span className="caption-status caption-status--error" role="alert">
+                  {bubbleError || 'Bubble save failed'}
+                </span>
+              ) : null}
+            </span>
           </h3>
-          {/* B17 substep 2 (revised, pt 4) — the armed bubble's editor: a
-              semi-transparent HOVER POPUP over the preview heading area
-              (ABSOLUTE — it steals ZERO preview space, and the button +
-              cues never reflow). Visible while armed AND (the Bubble button
-              is hovered, the popup is hovered, or a bubble was just armed —
-              ~2.5 s grace). EIGHT params, Tab / Shift+Tab walk 0..7
-              (type → size → x/y → W:H → rotation → tail → H/V → dialogue),
-              Tab on dialogue + Esc + click-away commit + disarm
-              (commitBubbles flushes the debounce). 1/2 is
-              CONTEXT-DEPENDENT (param 0 = type, param 6 = H/V). × removes
-              the bubble (one undo entry covers the whole armed session). */}
-          {armedBubble && (bubbleBtnHover || bubblePopupHover || bubbleJustPlaced) ? (
-            <div
-              className="bubble-panel" role="group" aria-label="Bubble editor"
-              onMouseEnter={() => setBubblePopupHover(true)}
-              onMouseLeave={() => setBubblePopupHover(false)}
-            >
+          {/* B17 substep 2 (revised, owner pt 1/2) — the armed bubble's
+              editor: an ABSOLUTE panel over the comic area (LEFT — it never
+              covers the preview), visible ONLY while a bubble is armed (the
+              hover/grace popup logic is gone). NINE params, Tab / Shift+Tab
+              walk 0..8 (type → size → fontsize → x/y → W:H → rotation →
+              tail → H/V → dialogue); Tab WRAPS dialogue → type; Esc +
+              click-away commit + disarm (commitBubbles flushes the debounce).
+              1/2 is CONTEXT-DEPENDENT (param 0 = type, param 7 = H/V). ×
+              removes the bubble (one undo entry covers the armed session). */}
+          {armedBubble ? (
+            <div className="bubble-panel" role="group" aria-label="Bubble editor">
               <span className="bubble-panel-title">
                 Bubble {bubbleEdit.index + 1}{armedBubbleCount > 1 ? ` / ${armedBubbleCount}` : ''}
               </span>
@@ -5192,29 +5244,17 @@ export default function ComicEditor({
                 className={'bubble-param' + (bubbleEdit.param === 2 ? ' bubble-param--armed' : '')}
                 onFocusCapture={() => armParam(2)}
               >
-                <span className="bubble-param-label">X</span>
+                <span className="bubble-param-label" title="Text size, 1–100 (50 = the standard 3.0 font); long text still shrinks-to-fit">Font</span>
                 <input
                   ref={el => { bubbleParamRefs.current[2] = el }}
-                  type="range" min="0" max="100" step="1"
-                  value={armedBubble.x}
-                  onChange={e => patchArmed({ x: Number(e.target.value) })}
+                  type="range" min="1" max="100" step="1"
+                  value={armedBubble.fontsize}
+                  onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
                 />
                 <input
-                  type="number" min="0" max="100" step="1"
-                  value={armedBubble.x}
-                  onChange={e => patchArmed({ x: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-                <span className="bubble-param-label">Y</span>
-                <input
-                  type="range" min="0" max="100" step="1"
-                  value={armedBubble.y}
-                  onChange={e => patchArmed({ y: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="0" max="100" step="1"
-                  value={armedBubble.y}
-                  onChange={e => patchArmed({ y: Number(e.target.value) })}
+                  type="number" min="1" max="100" step="1"
+                  value={armedBubble.fontsize}
+                  onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
                   onKeyDown={onBubbleFieldKeyDown}
                 />
               </div>
@@ -5223,9 +5263,40 @@ export default function ComicEditor({
                 className={'bubble-param' + (bubbleEdit.param === 3 ? ' bubble-param--armed' : '')}
                 onFocusCapture={() => armParam(3)}
               >
+                <span className="bubble-param-label">X</span>
+                <input
+                  ref={el => { bubbleParamRefs.current[3] = el }}
+                  type="range" min="-100" max="200" step="1"
+                  value={armedBubble.x}
+                  onChange={e => patchArmed({ x: Number(e.target.value) })}
+                />
+                <input
+                  type="number" min="-100" max="200" step="1"
+                  value={armedBubble.x}
+                  onChange={e => patchArmed({ x: Number(e.target.value) })}
+                  onKeyDown={onBubbleFieldKeyDown}
+                />
+                <span className="bubble-param-label">Y</span>
+                <input
+                  type="range" min="-100" max="200" step="1"
+                  value={armedBubble.y}
+                  onChange={e => patchArmed({ y: Number(e.target.value) })}
+                />
+                <input
+                  type="number" min="-100" max="200" step="1"
+                  value={armedBubble.y}
+                  onChange={e => patchArmed({ y: Number(e.target.value) })}
+                  onKeyDown={onBubbleFieldKeyDown}
+                />
+              </div>
+
+              <div
+                className={'bubble-param' + (bubbleEdit.param === 4 ? ' bubble-param--armed' : '')}
+                onFocusCapture={() => armParam(4)}
+              >
                 <span className="bubble-param-label" title="Aspect ratio (width : height)">W : H</span>
                 <input
-                  ref={el => { bubbleWRef.current = el; bubbleParamRefs.current[3] = el }}
+                  ref={el => { bubbleWRef.current = el; bubbleParamRefs.current[4] = el }}
                   type="number" min="0.1" max="1000" step="0.1"
                   value={armedBubble.w}
                   onChange={e => patchArmed({ w: Number(e.target.value) })}
@@ -5248,12 +5319,12 @@ export default function ComicEditor({
               </div>
 
               <div
-                className={'bubble-param' + (bubbleEdit.param === 4 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(4)}
+                className={'bubble-param' + (bubbleEdit.param === 5 ? ' bubble-param--armed' : '')}
+                onFocusCapture={() => armParam(5)}
               >
                 <span className="bubble-param-label" title="Rotation, degrees (CCW positive)">Rotation</span>
                 <input
-                  ref={el => { bubbleParamRefs.current[4] = el }}
+                  ref={el => { bubbleParamRefs.current[5] = el }}
                   type="range" min="0" max="360" step="1"
                   value={armedBubble.rotation}
                   onChange={e => patchArmed({ rotation: Number(e.target.value) })}
@@ -5267,12 +5338,12 @@ export default function ComicEditor({
               </div>
 
               <div
-                className={'bubble-param' + (bubbleEdit.param === 5 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(5)}
+                className={'bubble-param' + (bubbleEdit.param === 6 ? ' bubble-param--armed' : '')}
+                onFocusCapture={() => armParam(6)}
               >
                 <span className="bubble-param-label" title="Tail — T = triangle OUT, C = CUT-IN (both read the dial)">Tail</span>
                 <button
-                  ref={el => { bubbleParamRefs.current[5] = el }}
+                  ref={el => { bubbleParamRefs.current[6] = el }}
                   type="button"
                   className={'bubble-type-btn' + (!armedBubble.tail ? ' bubble-type-btn--on' : '')}
                   title="No tail"
@@ -5339,12 +5410,12 @@ export default function ComicEditor({
               </div>
 
               <div
-                className={'bubble-param' + (bubbleEdit.param === 6 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(6)}
+                className={'bubble-param' + (bubbleEdit.param === 7 ? ' bubble-param--armed' : '')}
+                onFocusCapture={() => armParam(7)}
               >
                 <span className="bubble-param-label" title="Text orientation — Horizontal / Vertical (keys 1 / 2 when this param is armed)">Text</span>
                 <button
-                  ref={el => { bubbleParamRefs.current[6] = el }}
+                  ref={el => { bubbleParamRefs.current[7] = el }}
                   type="button"
                   className={'bubble-type-btn' + ((armedBubble.orient || 'H') === 'H' ? ' bubble-type-btn--on' : '')}
                   title="Horizontal text (key 1)"
@@ -5359,12 +5430,12 @@ export default function ComicEditor({
               </div>
 
               <div
-                className={'bubble-param bubble-param--dialogue' + (bubbleEdit.param === 7 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(7)}
+                className={'bubble-param bubble-param--dialogue' + (bubbleEdit.param === 8 ? ' bubble-param--armed' : '')}
+                onFocusCapture={() => armParam(8)}
               >
                 <span className="bubble-param-label" title="The bubble's dialogue (Enter commits + disarms)">Dialogue</span>
                 <input
-                  ref={el => { bubbleParamRefs.current[7] = el }}
+                  ref={el => { bubbleParamRefs.current[8] = el }}
                   type="text"
                   value={armedBubble.text}
                   placeholder="… (empty = a bare bubble)"
@@ -5851,6 +5922,27 @@ export default function ComicEditor({
                                     preserveAspectRatio="none"
                                     aria-hidden="true"
                                   >
+                                    {/* Owner pt 3 — the DROPPING hit target: a
+                                        full-page rect, present ONLY in drop
+                                        mode. The overlay itself is
+                                        pointer-events:none (so the figure's
+                                        click/drag pass through), which means
+                                        document.elementsFromPoint SKIPS it —
+                                        the drop only "found" the overlay when
+                                        the pointer was over an existing
+                                        bubble (whose <g> is pointer-events:auto),
+                                        so new bubbles stacked on the old one.
+                                        This rect (pointer-events:all, the full
+                                        viewBox) is the hit target, so a click
+                                        ANYWHERE on the page drops a bubble;
+                                        its crosshair cursor signals drop mode. */}
+                                    {bubbleDropMode ? (
+                                      <rect
+                                        x={0} y={0} width={100} height={pageH}
+                                        className="bubble-drop-hit"
+                                        fill="transparent"
+                                      />
+                                    ) : null}
                                     {(p.bubbles || []).map((b, i) => {
                                       const geo = fitBubble(b, 100, pageH)
                                       const tail = tailGeom(b, geo)
@@ -5864,15 +5956,25 @@ export default function ComicEditor({
                                       // group — the owner's pt 8).
                                       const binX = geo.cx + geo.rx * 0.7
                                       const binY = geo.cy - geo.ry * 0.7
+                                      // Owner pt 9 — the GRABBABLE-STROKE hover:
+                                      // red stroke + the two-headed directional
+                                      // resize cursor (nearest of the 8).
+                                      const hovering = bubbleHover
+                                        && bubbleHover.pageId === p.id
+                                        && bubbleHover.index === i
                                       return (
                                         <g
                                           key={i}
-                                          className={'bubble-shape' + (armed ? ' bubble-shape--armed' : '')}
+                                          className={'bubble-shape'
+                                            + (armed ? ' bubble-shape--armed' : '')
+                                            + (hovering ? ' bubble-shape--hover-resize' : '')}
                                           onPointerDown={e => onBubblePointerDown(e, p.id, i)}
-                                          onPointerMove={onBubblePointerMove}
+                                          onPointerMove={e => onBubblePointerMove(e, p.id, i)}
                                           onPointerUp={onBubblePointerUp}
                                           onPointerCancel={onBubblePointerUp}
+                                          onPointerLeave={() => onBubbleHoverLeave(p.id, i)}
                                           onClick={e => onBubbleClick(e, p.id, i)}
+                                          style={hovering ? { cursor: resizeCursor(bubbleHover.dir) } : undefined}
                                         >
                                           {/* BODY — the only part that rotates */}
                                           <g transform={`rotate(${-theta} ${geo.cx} ${geo.cy})`}>
@@ -5931,33 +6033,37 @@ export default function ComicEditor({
                                             tail.circles.map((c, k) => (
                                               <circle
                                                 key={k}
-                                                cx={c.x} cy={c.y} r={c.r}
+                                                cx={c.cx} cy={c.cy} r={c.r}
                                                 className="bubble-tail-circle"
                                               />
                                             ))
                                           ) : null}
-                                          {/* TEXT — rotated group (90° more
-                                              when vertical), clipped when the
-                                              text overflows the interior. */}
+                                          {/* TEXT — PAGE-RELATIVE (owner pt 7):
+                                              the words stay horizontal (or
+                                              exactly 90° when V) no matter how
+                                              the bubble rotates; the clip
+                                              tracks the ROTATED body interior. */}
                                           <g
-                                            transform={`rotate(${-theta} ${geo.cx} ${geo.cy})${geo.vertical ? ` rotate(90 ${geo.cx} ${geo.cy})` : ''}`}
                                             clipPath={geo.overflow ? `url(#${clipId})` : undefined}
                                           >
                                             {geo.overflow ? (
                                               <clipPath id={clipId}>
-                                                <ellipse cx={geo.cx} cy={geo.cy} rx={geo.rx * 0.94} ry={geo.ry * 0.94} />
+                                                <ellipse cx={geo.cx} cy={geo.cy} rx={geo.rx * 0.94} ry={geo.ry * 0.94}
+                                                          transform={`rotate(${-theta} ${geo.cx} ${geo.cy})`} />
                                               </clipPath>
                                             ) : null}
-                                            {geo.lines.map((ln, k) => (
-                                              <text
-                                                key={k}
-                                                x={ln.x} y={ln.y}
-                                                className="bubble-text"
-                                                textAnchor="middle"
-                                                dominantBaseline="central"
-                                                style={{ fontSize: `${geo.font}px` }}
-                                              >{ln.text}</text>
-                                            ))}
+                                            <g transform={geo.vertical ? `rotate(90 ${geo.cx} ${geo.cy})` : undefined}>
+                                              {geo.lines.map((ln, k) => (
+                                                <text
+                                                  key={k}
+                                                  x={ln.x} y={ln.y}
+                                                  className="bubble-text"
+                                                  textAnchor="middle"
+                                                  dominantBaseline="central"
+                                                  style={{ fontSize: `${geo.font}px` }}
+                                                >{ln.text}</text>
+                                              ))}
+                                            </g>
                                           </g>
                                           {/* BIN — the PageBin trash icon
                                               (scaled down), page space,

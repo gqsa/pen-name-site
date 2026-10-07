@@ -37,6 +37,12 @@ export const MAX_W = 50
 // mid-type — owner's revision pt 9).
 export const FONT_STD = 3.0
 export const FONT_MIN = 1.5
+// The MAX font (fontsize 100 maps here). The fontsize parameter (1–100,
+// default 50) maps linearly to the starting font:
+//   font = clamp(fontsize · 0.06, FONT_MIN, FONT_MAX)
+// (50 → 3.0 = FONT_STD, so the default is unchanged; shrink-to-fit still
+// applies below — owner's revision pt 8: an explicit text-size parameter).
+export const FONT_MAX = 6.0
 // The text box = 80% of the ellipse extent in each direction.
 const TEXT_INSET = 0.8
 // Average character width ≈ 0.52 · font (a comic face is wide); line height
@@ -54,7 +60,7 @@ function num(v, d, lo, hi) {
 // exactly this, then arms the editor on it). The key order is the lock-step
 // wire contract shared with the server's normBubble — do not reorder.
 export const DEFAULT_BUBBLE = {
-  type: 1, size: 40, x: 50, y: 50, w: 2, h: 1, rotation: 0,
+  type: 1, size: 40, fontsize: 50, x: 50, y: 50, w: 2, h: 1, rotation: 0,
   stroke: 1, tail: null, text: '', orient: 'H',
 }
 
@@ -70,8 +76,15 @@ export function clampBubble(b = {}) {
   return {
     type,
     size: num(o.size, 40, 1, 100),
-    x: num(o.x, 50, 0, 100),
-    y: num(o.y, 50, 0, 100),
+    fontsize: num(o.fontsize, 50, 1, 100),
+    // x/y are the bottom-left ANCHOR as page %s. They are allowed to run
+    // OUTSIDE [0,100] (a generous [-100,200]) so a bubble may overhang any
+    // edge by up to half a radius — SYMMETRICALLY, in all four directions
+    // (owner's revision pt 10). The renderer re-clamps the CENTER to
+    // [half-radius, page − half-radius], so the actual overhang is always ≤
+    // half a radius regardless of how far the stored anchor sits.
+    x: num(o.x, 50, -100, 200),
+    y: num(o.y, 50, -100, 200),
     w: num(o.w, 2, 0.1, 1000),
     h: num(o.h, 1, 0.1, 1000),
     rotation: num(o.rotation, 0, 0, 360),
@@ -152,7 +165,10 @@ export function fitBubble(bubble, pageW = 100, pageH = 150) {
   const availH = vertical ? TEXT_INSET * 2 * rx : TEXT_INSET * 2 * ry
   const cplOf = (f) => Math.max(1, Math.floor(availW / (CHAR_W * f)))
 
-  let font = FONT_STD
+  // Starting font = the requested fontsize (·0.06, clamped to the floor/
+  // cap). If the text still doesn't fit at that size, shrink-to-fit below
+  // (to FONT_MIN, then clip) — the requested size is honoured when it fits.
+  let font = Math.min(FONT_MAX, Math.max(FONT_MIN, b.fontsize * 0.06))
   let lines = (b.text === '') ? [] : wrapText(b.text, cplOf(font))
   let req = lines.length * LINE_H * font
   if (req > availH) {
@@ -249,16 +265,25 @@ export function tailGeom(bubble, geo) {
 }
 
 // The THOUGHT body — a cloud: N quadratic bumps around the (unrotated)
-// ellipse, each bump's control point pushed out to ~1.14× the radius at the
-// mid-angle. Rendered INSIDE the bubble's rotate(−θ) group, like the ellipse.
-export function cloudPath(geo, bumps = 12, scale = 1.14) {
+// ellipse. Each bump's control point is pushed out by a per-bump scale that
+// VARIES deterministically in [1.03, 1.30] — a sin-hash of the bump index +
+// the bubble's optional `seed` — so the cloud reads as organic (big and
+// small bulges, irregular) rather than a uniform scallop (owner's revision
+// pt 5). Mid-angles are evenly spaced; the whole thing is a pure function
+// (NO Math.random) so identical input gives identical output (test-locked).
+// Rendered INSIDE the bubble's rotate(−θ) group, like the ellipse.
+export function cloudPath(geo, bumps = 12, seed = 0) {
+  const N = Math.max(3, Math.floor(bumps))
   const P = (a) => [geo.cx + geo.rx * Math.cos(a), geo.cy - geo.ry * Math.sin(a)]
   const f = (v) => Math.round(v * 100) / 100
   const parts = [`M ${f(P(0)[0])} ${f(P(0)[1])}`]
-  for (let i = 0; i < bumps; i++) {
-    const a0 = (i / bumps) * 2 * Math.PI
-    const a1 = ((i + 1) / bumps) * 2 * Math.PI
+  for (let i = 0; i < N; i++) {
+    const a0 = (i / N) * 2 * Math.PI
+    const a1 = ((i + 1) / N) * 2 * Math.PI
     const am = (a0 + a1) / 2
+    // Deterministic per-bump scale in [1.03, 1.30] (a GLSL-style sin-hash):
+    const h = 0.5 + 0.5 * Math.sin((i + 1) * 12.9898 + seed * 78.233)
+    const scale = 1.03 + h * 0.27
     const mx = geo.cx + scale * geo.rx * Math.cos(am)
     const my = geo.cy - scale * geo.ry * Math.sin(am)
     const p1 = P(a1)

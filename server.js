@@ -1368,8 +1368,12 @@ function normBubble(b) {
   return {
     type: (b.type === 2) ? 2 : 1,          // 1 = speech, 2 = thought
     size: normBubbleValue(b.size, 1, 100, 40), // width, % of the MAX width (50u = half page)
-    x: normBubbleValue(b.x, 0, 100, 50),   // bottom-left corner, % of the page
-    y: normBubbleValue(b.y, 0, 100, 50),
+    fontsize: normBubbleValue(b.fontsize, 1, 100, 50), // text size 1-100 (50 = the 3.0 standard font)
+    // x/y = the bottom-left ANCHOR, % of the page. They may run OUTSIDE
+    // [0,100] (a generous [-100,200]) so a bubble overhangs ANY edge
+    // SYMMETRICALLY (up to half a radius — the renderer re-clamps the center).
+    x: normBubbleValue(b.x, -100, 200, 50),
+    y: normBubbleValue(b.y, -100, 200, 50),
     w: normBubbleValue(b.w, 0.1, 1000, 2), // the W:H ASPECT ratio
     h: normBubbleValue(b.h, 0.1, 1000, 1),
     rotation: normBubbleValue(b.rotation, 0, 360, 0),
