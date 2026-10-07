@@ -18,6 +18,21 @@
 //                        comic, and is lost when the text refreshes. Use it
 //                        for agent-generated prompts (danbooru / minimax h3)
 //                        that sit alongside the story.
+//   >> <type>; <x>/<y>; a SPEECH BUBBLE on this media page (B17 substep 1).
+//   <W:H>; <rot>;       The line sits IMMEDIATELY AFTER the [media N] marker,
+//   <stroke>; <tail>;   BEFORE the bottom captions; consecutive `>>` lines
+//   "<text>"            are multiple bubbles, in order. Fields: type
+//                        (1 = speech, 2 = thought); x/y = the bubble's
+//                        bottom-left corner, % of the page; W:H = the aspect
+//                        ratio (the text auto-fits inside); rot = the whole
+//                        bubble's rotation, degrees; stroke = the outline
+//                        thickness, px; tail = EMPTY (no tail) | T<deg>
+//                        (points OUT at that angle, speaker on-page) |
+//                        C<deg> (cut-in, speaker off-page); text = the
+//                        dialogue, quoted — a `|` inside = a page break (the
+//                        reader paging is B8). A `>>` line ANYWHERE else —
+//                        or one that doesn't fully parse — is PROSE (never a
+//                        bubble; the fault-tolerance rule applies).
 //
 // Everything else the owner types is PROSE: it is preserved in the text pane
 // but is NOT part of the comic model, so applying never creates or deletes
@@ -32,6 +47,54 @@ const MARKER_RE = /^\[media (\d+)\]\s*$/
 const FENCE_RE = /^\s*---\s*$/
 const CAP_RE = /^>\s?(.*)$/
 const isBlank = (s) => s.trim() === ''
+
+// --- B17 substep 1 — the SPEECH-BUBBLE dialect (the `>>` line) --------------
+// The canonical line (bubbleToLine's EXACT output — one space per field):
+//   >> <type>; <x>/<y>; <W:H>; <rotation>; <stroke>; <tail>; "<text>"
+//   >> 1; 100/100; 2:1; 15; 1; T270; "Hi"
+// type is 1 or 2 ONLY (an other value is prose — unknown content is never a
+// bubble); the numeric fields accept any non-negative number (lenient — the
+// server clamps them); the tail is T<deg>, C<deg>, or EMPTY (no tail).
+//
+// HAZARD the claim loops guard against: `>> …` matches CAP_RE too
+// (^>\s?(.*)$ captures "> …"), so a `>>` line would otherwise be swallowed
+// as a caption. BUBBLE_PREFIX_RE is the boundary: both caption-claim loops
+// STOP at a `>>`-prefixed line, and the bubble run (valid lines only) is
+// consumed right after the marker, before the bottom captions.
+const NUM = '\\d+(?:\\.\\d+)?'
+const BUBBLE_PREFIX_RE = /^>>/
+const BUBBLE_LINE_RE = new RegExp(
+  `^>>\\s*(1|2)\\s*;\\s*(${NUM})\\s*/\\s*(${NUM})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;`
+  + `\\s*(${NUM})\\s*;\\s*(${NUM})\\s*;\\s*(T${NUM}|C${NUM}|)\\s*;\\s*"(.*)"\\s*$`
+)
+
+// lineToBubble(line) → the parsed bubble object, or null when the line does
+// not FULLY match the dialect (null = "not a bubble" — the caller treats the
+// line as prose; it never creates or deletes anything).
+export function lineToBubble(line) {
+  const m = String(line).match(BUBBLE_LINE_RE)
+  if (!m) return null
+  const tail = m[8]
+  return {
+    type: Number(m[1]),
+    x: Number(m[2]),
+    y: Number(m[3]),
+    w: Number(m[4]),
+    h: Number(m[5]),
+    rotation: Number(m[6]),
+    stroke: Number(m[7]),
+    tail: tail ? { kind: tail[0], deg: Number(tail.slice(1)) } : null,
+    text: m[9],
+  }
+}
+
+// bubbleToLine(bubble) → the canonical `>>` line (the tail field is EMPTY
+// for a no-tail bubble: `…; 1; ; "Hi"`).
+export function bubbleToLine(bubble) {
+  const tail = bubble.tail ? `${bubble.tail.kind}${bubble.tail.deg}` : ''
+  return `>> ${bubble.type}; ${bubble.x}/${bubble.y}; ${bubble.w}:${bubble.h}; `
+    + `${bubble.rotation}; ${bubble.stroke}; ${tail}; "${bubble.text}"`
+}
 
 // --- B18 round 6 — COMMENT-OUT PUNCTUATION ----------------------------------
 // `%% ... %%` — a BLOCK COMMENT (multi-line capable). Anything between `%%`
@@ -125,6 +188,9 @@ export function comicToMarkdown(pages) {
       const num = pageToNumber.get(p.id)
       if (p.caption_top) for (const line of String(p.caption_top).split('\n')) out.push('> ' + line)
       out.push(`[media ${num}]`)
+      // B17 — the bubble lines: IMMEDIATELY after the marker, before the
+      // bottom captions (the canonical placement; the parser claims them).
+      if (p.bubbles && p.bubbles.length) for (const b of p.bubbles) out.push(bubbleToLine(b))
       if (p.caption_bottom) for (const line of String(p.caption_bottom).split('\n')) out.push('> ' + line)
     } else {
       const isSlot = (p.caption_position === 'media')
@@ -145,12 +211,16 @@ export function comicToMarkdown(pages) {
 }
 
 // markdownToBlocks(md) → an ORDERED array of blocks, each:
-//   { type: 'media', number, top, bottom }   a [media N] marker + captions, or
-//   { type: 'media', number: null, top, bottom }  a bare [media ?] slot, or
+//   { type: 'media', number, top, bottom, bubbles }   a [media N] marker +
+//     captions + the bubble run (null when the text has none), or
+//   { type: 'media', number: null, top, bottom, bubbles }  a bare [media ?]
+//     slot (its `>>` lines, typed under the slot, ride the new page), or
 //   { type: 'captionPage', text }            a ---fenced prose block.
 // Fault-tolerant: unrecognized lines are ignored (never create / delete). A
 // `>` line is a caption only when adjacent (no blank line) to a marker; a
-// fence must be well-formed (exactly three dashes) to delimit a caption page.
+// fence must be well-formed (exactly three dashes) to delimit a caption page;
+// a `>>` line is a bubble only when adjacent (consecutive) after a marker and
+// fully parseable — otherwise it is prose (the B17 placement rule).
 export function markdownToBlocks(md) {
   // B18 round 6 — strip comments (%% ... %%) BEFORE parsing: they are visible
   // in the text pane but never rendered in the preview or applied to the comic.
@@ -188,21 +258,35 @@ export function markdownToBlocks(md) {
     let k = i - 1
     const topLines = []
     while (k >= 0) {
-      if (consumed.has(k) || isBlank(lines[k]) || MARKER_RE.test(lines[k]) || FENCE_RE.test(lines[k]) || /^\[media \?\]\s*$/.test(lines[k])) break
+      // A `>>`-prefixed line is a bubble (or prose) — it is NEVER a caption,
+      // and a `>>` line above the marker is prose (the placement rule), so it
+      // is a top-claim boundary (CAP_RE would otherwise match it).
+      if (consumed.has(k) || isBlank(lines[k]) || MARKER_RE.test(lines[k]) || FENCE_RE.test(lines[k]) || /^\[media \?\]\s*$/.test(lines[k]) || BUBBLE_PREFIX_RE.test(lines[k])) break
       const cm = lines[k].match(CAP_RE)
       if (!cm) break
       topLines.unshift(cm[1]); consumed.add(k); k -= 1
     }
+    // B17 — the bubble run: consecutive `>>` lines IMMEDIATELY after the
+    // marker (before any bottom caption) are this page's bubbles, in order.
+    // A `>>` line that doesn't fully parse is PROSE — it ends the run, and
+    // (via BUBBLE_PREFIX_RE in the claim below) the caption claim stops at it
+    // too, so it is never misread as a caption.
+    const bubbles = []
     let l = i + 1
+    while (l < n) {
+      const bub = lineToBubble(lines[l])
+      if (!bub) break
+      bubbles.push(bub); consumed.add(l); l += 1
+    }
     const bottomLines = []
     while (l < n) {
-      if (consumed.has(l) || isBlank(lines[l]) || MARKER_RE.test(lines[l]) || FENCE_RE.test(lines[l]) || /^\[media \?\]\s*$/.test(lines[l])) break
+      if (consumed.has(l) || isBlank(lines[l]) || MARKER_RE.test(lines[l]) || FENCE_RE.test(lines[l]) || /^\[media \?\]\s*$/.test(lines[l]) || BUBBLE_PREFIX_RE.test(lines[l])) break
       const cm = lines[l].match(CAP_RE)
       if (!cm) break
       bottomLines.push(cm[1]); consumed.add(l); l += 1
     }
 
-    blocks.push({ type: 'media', number, top: topLines.join('\n'), bottom: bottomLines.join('\n'), _pos: i })
+    blocks.push({ type: 'media', number, top: topLines.join('\n'), bottom: bottomLines.join('\n'), bubbles: bubbles.length ? bubbles : null, _pos: i })
     consumed.add(i)
   }
 
@@ -221,6 +305,14 @@ export function toPlainText(md) {
   return stripComments(String(md))
     .split('\n')
     .map((line) => {
+      // B17 — a valid `>>` bubble line copies as its actual words (the quoted
+      // dialogue); an INVALID `>>` line is prose AS-IS (returned before CAP_RE,
+      // which would otherwise swallow `>> …` and copy it as "> …").
+      if (BUBBLE_PREFIX_RE.test(line)) {
+        const bub = lineToBubble(line)
+        if (bub) return bub.text
+        return line // prose — the owner's exact characters
+      }
       const cap = line.match(CAP_RE)
       if (cap) return cap[1]
       if (FENCE_RE.test(line)) return ''
@@ -274,6 +366,9 @@ export function buildTargetDoc(blocks, numberToPageId, pages, theme) {
           caption_top: block.top || null,
           caption_bottom: block.bottom || null,
           caption_position: p.caption_position || 'top',
+          // B17 — the page's bubbles as the text pane carries them (null when
+          // the text has none — an explicit clear, not "keep the old ones").
+          bubbles: block.bubbles ?? null,
         })
       } else {
         // A NEW media placeholder (a typed number the comic doesn't have yet,
@@ -286,6 +381,9 @@ export function buildTargetDoc(blocks, numberToPageId, pages, theme) {
           caption_top: null,
           caption_bottom: null,
           caption_position: 'media',
+          // B17 — bubbles typed under the [media ?] slot ride along to the
+          // new page (they are placed on that page in the text pane).
+          bubbles: block.bubbles ?? null,
         })
         seq += 1
       }
@@ -301,6 +399,7 @@ export function buildTargetDoc(blocks, numberToPageId, pages, theme) {
           caption_top: null,
           caption_bottom: null,
           caption_position: 'page',
+          bubbles: null, // B17 — caption pages carry no bubbles (no media)
         })
       } else {
         // A NEW caption page (no existing page carries this exact text).
@@ -311,6 +410,7 @@ export function buildTargetDoc(blocks, numberToPageId, pages, theme) {
           caption_top: null,
           caption_bottom: null,
           caption_position: 'page',
+          bubbles: null, // B17 — caption pages carry no bubbles (no media)
         })
         seq += 1
       }
@@ -326,6 +426,9 @@ export function buildTargetDoc(blocks, numberToPageId, pages, theme) {
         caption_top: p.caption_top ?? null,
         caption_bottom: p.caption_bottom ?? null,
         caption_position: p.caption_position || 'top',
+        // B17 — the KEPT page is UNTOUCHED by the text: its stored bubbles
+        // survive (the text pane's view of them is exactly these lines).
+        bubbles: p.bubbles ?? null,
       })
     }
   }

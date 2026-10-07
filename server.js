@@ -531,6 +531,23 @@ for (const [table, col, type] of [
   }
 }
 
+// B17 (substep 1) — the per-page SPEECH BUBBLES (the data-model slot; the
+// admin's transient editor is the next B17 step, the reader half is B8).
+// One nullable TEXT column holds the page's bubble ARRAY as JSON
+// (null = no bubbles):
+//   [{ type: 1|2, x, y, w, h, rotation, stroke,
+//      tail: null | { kind: 'T'|'C', deg }, text }]
+// The DIALECT (the `>>` line in the text pane) is owned by
+// admin-frontend/src/textMode.js (bubbleToLine / lineToBubble) — the owner's
+// canonical format; this column is just the storage of that line's fields.
+// Same PRAGMA-guarded ADD COLUMN pattern as the B18 caption columns —
+// idempotent (a restart on an already-migrated DB never re-runs).
+{
+  const cpCols = db.prepare('PRAGMA table_info(comic_pages)').all().map(r => r.name);
+  if (!cpCols.includes('bubbles'))
+    db.exec(`ALTER TABLE comic_pages ADD COLUMN bubbles TEXT`);
+}
+
 // B18 round 5 — text-mode drafts (server-side, shared across browsers). The
 // owner's re-scope: a draft must survive a reload AND be visible from another
 // browser, so it lives in the DB (not localStorage). One row per comic that
@@ -1337,6 +1354,53 @@ function readJsonBody(req) {
   });
 }
 
+// B17 (substep 1) — the per-page bubble ARRAY (comic_pages.bubbles = JSON text,
+// null = no bubbles). Lenient per-FIELD coercion (the text dialect is
+// fault-tolerant — the text pane is the owner's entry point), but a hard TYPE
+// gate: `bubbles` must be absent (undefined → keep the row's value), null
+// (clear), or an array of objects — anything else throws → the route's 400
+// (like the text-draft PUT's `draft (string) required` gate).
+function normBubbleValue(v, min, max, def) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+}
+function normBubble(b) {
+  return {
+    type: (b.type === 2) ? 2 : 1,          // 1 = speech, 2 = thought
+    x: normBubbleValue(b.x, 0, 100, 50),   // bottom-left corner, % of the page
+    y: normBubbleValue(b.y, 0, 100, 50),
+    w: normBubbleValue(b.w, 0.1, 1000, 2), // the W:H ASPECT ratio (auto-fit)
+    h: normBubbleValue(b.h, 0.1, 1000, 1),
+    rotation: normBubbleValue(b.rotation, 0, 360, 0),
+    stroke: normBubbleValue(b.stroke, 0.1, 100, 1),
+    tail: (b.tail && typeof b.tail === 'object' && !Array.isArray(b.tail)
+      && (b.tail.kind === 'T' || b.tail.kind === 'C') && Number.isFinite(Number(b.tail.deg)))
+      ? { kind: b.tail.kind, deg: normBubbleValue(b.tail.deg, 0, 360, 0) }
+      : null,                                // null = NO tail (a plain ellipse)
+    text: (typeof b.text === 'string') ? b.text : '',
+  };
+}
+function normBubbles(input) {
+  if (input === undefined) return undefined; // absent → keep the row's value
+  if (input === null) return null;           // explicit clear
+  if (!Array.isArray(input)) throw new Error('bubbles (array|null) required');
+  for (const b of input) {
+    if (typeof b !== 'object' || b === null || Array.isArray(b))
+      throw new Error('bubbles: every entry must be an object');
+  }
+  const arr = input.map(normBubble);
+  return arr.length ? arr : null; // [] = "no bubbles" = null (one stored shape)
+}
+function parseBubblesStored(stored) {
+  // The stored JSON text (or null) → a JS array (or null). Fault-tolerant:
+  // corrupt JSON reads as "no bubbles" rather than breaking the content read.
+  if (stored === null || stored === undefined) return null;
+  try {
+    const arr = JSON.parse(stored);
+    return Array.isArray(arr) ? arr : null;
+  } catch { return null; }
+}
+
 // B2.4: the editors' data source — every content row + counts, in one read.
 // GET → CSRF-exempt (the middleware checks POST only); the admin gate is the door.
 app.get('/api/admin/content', (req, res) => {
@@ -1344,6 +1408,10 @@ app.get('/api/admin/content', (req, res) => {
   const stories = db.prepare('SELECT * FROM stories ORDER BY id').all();
   const comics = db.prepare('SELECT * FROM comics ORDER BY id').all();
   const pages = db.prepare('SELECT * FROM comic_pages ORDER BY comic_id, page_number').all();
+  // B17 (substep 1) — the stored bubbles JSON → a JS array per page (null =
+  // none); the editor's docSnapshot / text pane / B8 reader all read the same
+  // parsed shape (the `>>` dialect line is textMode.js's job, not the server's).
+  for (const p of pages) p.bubbles = parseBubblesStored(p.bubbles);
   const images = db.prepare('SELECT * FROM images ORDER BY id').all();
   const videos = db.prepare('SELECT * FROM videos ORDER BY id').all();
   // B18 round 5 — flag the comics that hold a server-side text-mode draft (the
@@ -1485,7 +1553,11 @@ app.delete('/api/admin/comics/:id/text-draft', (req, res) => {
 app.post('/api/admin/comic-pages', async (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
   try {
-    const { comic_id, page_number, file_path, caption, caption_position } = await readJsonBody(req);
+    const { comic_id, page_number, file_path, caption, caption_position, bubbles } = await readJsonBody(req);
+    // B17 (substep 1) — the page's speech bubbles (the bubble ARRAY, or null =
+    // none; absent → the column default of NULL). normBubbles type-gates → the
+    // catch below answers 400 (same house gate as the text-draft PUT).
+    const bubblesJson = normBubbles(bubbles);
     // B18 — caption_position: 'top' (default, round-1 layout) | 'bottom' |
     // 'page' (a caption-only page — no image). Unknown values fall back to the
     // default instead of 400ing (a lenient reader, like the existing routes).
@@ -1507,8 +1579,9 @@ app.post('/api/admin/comic-pages', async (req, res) => {
     } else if (!file_path) {
       return res.status(400).json({ error: 'comic_id + integer page_number (>= 1) + file_path required (or position "page" for a caption-only page, "media" for an empty media slot)' });
     }
-    const r = db.prepare('INSERT INTO comic_pages (comic_id, page_number, file_path, caption, caption_position) VALUES (?,?,?,?,?)')
-      .run(Number(comic_id), page_number, (pos === 'page' || pos === 'media') ? null : String(file_path), caption ?? null, pos);
+    const r = db.prepare('INSERT INTO comic_pages (comic_id, page_number, file_path, caption, caption_position, bubbles) VALUES (?,?,?,?,?,?)')
+      .run(Number(comic_id), page_number, (pos === 'page' || pos === 'media') ? null : String(file_path), caption ?? null, pos,
+        bubblesJson === undefined ? null : JSON.stringify(bubblesJson));
     res.status(201).json({ success: true, id: Number(r.lastInsertRowid) });
   } catch (e) {
     if (/UNIQUE constraint failed/.test(e.message))
@@ -1544,11 +1617,17 @@ app.patch('/api/admin/comic-pages/:id', async (req, res) => {
     const pos = (b.caption_position === undefined || b.caption_position === null)
       ? (row.caption_position ?? 'top')
       : (['top', 'bottom', 'page', 'media'].includes(b.caption_position) ? b.caption_position : (row.caption_position ?? 'top'));
-    db.prepare('UPDATE comic_pages SET page_number=?, caption=?, file_path=?, caption_position=? WHERE id=?')
+    // B17 (substep 1) — bubbles: ABSENT keeps the row's value (partial-update
+    // contract); null / [] CLEARS (→ SQL NULL); an array SETS it. A wrong TYPE
+    // throws in normBubbles → the 400 below (the house gate).
+    const bub = b.bubbles === undefined ? undefined : normBubbles(b.bubbles);
+    db.prepare('UPDATE comic_pages SET page_number=?, caption=?, file_path=?, caption_position=?, bubbles=? WHERE id=?')
       .run(b.page_number ?? row.page_number,
            b.caption === undefined ? row.caption : b.caption, // explicit null CLEARS the caption
            b.file_path ?? row.file_path,
-           pos, id);
+           pos,
+           bub === undefined ? row.bubbles : (bub === null ? null : JSON.stringify(bub)),
+           id);
     res.json({ success: true, id, caption_position: pos });
   } catch (e) {
     if (/UNIQUE constraint failed/.test(e.message))

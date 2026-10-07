@@ -935,6 +935,10 @@ export default function ComicEditor({
         caption_top: p.caption_top ?? null,
         caption_bottom: p.caption_bottom ?? null,
         caption_position: p.caption_position || 'top',
+        // B17 — the page's bubble array (null when it has none). Present on
+        // BOTH sides of a docsEqual comparison (fresh snapshots), so the
+        // stable key order holds and bubble changes register as dirty.
+        bubbles: p.bubbles ?? null,
       }))
     const comic = (comicsRef.current || []).find(c => c.id === cid)
     return { theme: comic ? (comic.theme_colour ?? null) : null, pages: pagesSnap }
@@ -1046,6 +1050,9 @@ export default function ComicEditor({
           file_path: p.file_path,
           caption: p.caption,
           caption_position: p.caption_position || 'page',
+          // B17 — the new page's bubbles (a [media ?] slot's typed bubbles
+          // ride here; null when it has none → the column default of NULL).
+          bubbles: p.bubbles ?? null,
         }),
       })
       if (!res.ok) throw new Error(`undo add answered ${res.status}`)
@@ -1060,7 +1067,10 @@ export default function ComicEditor({
     for (const p of target.pages) {
       const pid = createdMap.get(p.id) || p.id
       const curP = curById.get(p.id)
-      const base = curP || { caption: p.caption ?? null, caption_top: null, caption_bottom: null }
+      // B17 — a page this call just CREATED has no stored bubbles either
+      // (base.bubbles = null), so a fresh page's bubbles came via the POST
+      // and need no PATCH; an EXISTING page's stored array is the diff base.
+      const base = curP || { caption: p.caption ?? null, caption_top: null, caption_bottom: null, bubbles: null }
       if ((base.caption ?? null) !== (p.caption ?? null)) {
         const res = await fetch(`/api/admin/comic-pages/${pid}`, {
           method: 'PATCH',
@@ -1084,6 +1094,19 @@ export default function ComicEditor({
           body: JSON.stringify({ caption: p.caption_bottom ?? null, slot: 'bottom' }),
         })
         if (!res.ok) throw new Error(`undo caption slot answered ${res.status}`)
+      }
+      // B17 — bubbles (a SEPARATE PATCH — the server's partial-update
+      // contract: absent keeps, null clears, array sets). The arrays carry a
+      // stable key order (type,x,y,w,h,rotation,stroke,tail,text — the same
+      // order the server's normalizer writes), so JSON.stringify is a fair
+      // equality test. An explicit null here CLEARS the page's bubbles.
+      if (JSON.stringify(base.bubbles ?? null) !== JSON.stringify(p.bubbles ?? null)) {
+        const res = await fetch(`/api/admin/comic-pages/${pid}`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ bubbles: p.bubbles ?? null }),
+        })
+        if (!res.ok) throw new Error(`undo bubbles answered ${res.status}`)
       }
     }
     // 4) Order — ONE reorder with the complete target set (the server
@@ -1122,6 +1145,10 @@ export default function ComicEditor({
       caption_top: p.caption_top ?? null,
       caption_bottom: p.caption_bottom ?? null,
       caption_position: p.caption_position || 'top',
+      // B17 — the page's bubbles (null when it has none); a chained
+      // undo/redo reads the refs through docSnapshot, which now snapshots
+      // bubbles, so the mirror must carry them or the next diff goes blind.
+      bubbles: p.bubbles ?? null,
     }))
     const nextPages = [...others, ...applied]
     pagesRef.current = nextPages
