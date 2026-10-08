@@ -769,10 +769,6 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   .comic-editor { max-width: min(1600px, 96vw); }
   .comic-split .comic-left { flex: 1 1 0; }
   .comic-split .comic-right { flex: 1.4 1 0; }
-  /* The armed panel stays over the (now narrower) left pane — at 1:1.4 the
-     left pane is (100%-gap)·1/2.4 ≈ 41.67% of the split, so cap it there to
-     keep it clear of the preview. */
-  .bubble-panel { max-width: calc(41.67% - 10px); }
   .preview-thumb { max-height: 70vh; }
   /* Media: the SAME width as the other two editors — the item cards use the
      room, and the previews grow a little. */
@@ -789,12 +785,12 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
      Bubbles render ABOVE the caption bars (z-index: the .cap-bar stacking
      context) and may overhang by up to a half radius (the model layer
      clamps the centre), the owner's pt 12.
-   • the armed panel is a semi-transparent HOVER POPUP over the preview
-     header area — ABSOLUTE, so it steals zero layout space (the owner's
-     pt 4). Visible while armed AND (the Bubble button is hovered, the
-     popup is hovered, or a bubble was just armed — ~2.5 s grace).
-     EIGHT params: type → size → x/y → W:H → rotation → tail (dial) →
-     H/V → dialogue.
+   • the armed panel is a REGULAR in-flow card at the TOP of the left pane
+     (above the tiles, left of the preview — the owner's issue 1, round 11):
+     it replaces the comic pickers while a bubble is armed and is gone the
+     moment none is — no hover popup, no absolute overlay. NINE params:
+     type → size → font/min → x/y → W:H → rotation → tail (dial) → H/V →
+     dialogue (with the B/I/U/S inline markers).
    • a speech tail is ONE merged outline (white fill + black stroke, the
      owner's pt 1); a thought bubble = a cloudy body + a tail of 3
      tapering circles (pt 6). Tail angles are ABSOLUTE page space — the
@@ -819,7 +815,6 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
    tail's fill merges with the body's rim). */
 .bubble-body { fill: #fff; stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
 .bubble-tail { fill: #fff; stroke: #1a1a1a; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
-.bubble-tail-line { fill: none; stroke: #1a1a1a; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 .bubble-tail-circle { fill: #fff; stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
 /* Comic dialogue (the owner's pt 15 — "this font is horrible for comics"). */
 .bubble-text {
@@ -831,7 +826,7 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
 .bubble-bin-bg { fill: rgba(255, 255, 255, .92); stroke: #1a1a1a; vector-effect: non-scaling-stroke; }
 .bubble-bin:hover .bubble-bin-bg { fill: var(--accent); }
 .bubble-bin:hover { color: #fff; }
-/* The dropper's ghost (a dashed default-size bubble at the cursor). */
+/* The dropper's ghost (a dashed DROP-SIZE (60) bubble at the cursor). */
 .bubble-drop-ghost { fill: rgba(255, 255, 255, .25); stroke: var(--accent); stroke-dasharray: 4 3; }
 /* Owner pt 3 — the drop-mode HIT TARGET (a full-page SVG rect, rendered only
    while drop mode is on). The overlay itself is pointer-events:none, so it is
@@ -843,29 +838,26 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
    stroke + two-headed directional arrow"). The directional cursor itself is
    set inline on the <g> (resizeDir → resizeCursor: n/s/e/w/ne/nw/se/sw). */
 .bubble-shape--hover-resize .bubble-body,
-.bubble-shape--hover-resize .bubble-tail { stroke: #e11d1d; }
+.bubble-shape--hover-resize .bubble-tail,
+.bubble-shape--hover-resize .bubble-tail-circle { stroke: #e11d1d; }
 
-/* The armed panel — a semi-transparent HOVER POPUP over the COMIC AREA (the
-   left pane; the owner's pt 1 — "something shouldn't visually block a preview
-   window, which literally exists to be seen"): absolute against `.comic-split`
-   (its only positioned ancestor), so it pops over the comic area, never the
-   preview. max-width = the left pane's width (both panes flex:1). Wraps on
-   narrow panes. */
+/* The armed panel (B17 round 11, the owner's issue 1) — a REGULAR in-flow
+   card at the TOP of the left pane: above the tiles, left of the preview. It
+   REPLACES the comic pickers while a bubble is armed and is GONE the moment
+   none is — no hover popup, no absolute overlay (the old popup covered the
+   preview and ate the dropper's clicks). One card, one row per param. */
 .bubble-panel {
-  position: absolute; top: 50px; left: 12px; z-index: 40;
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
-  max-width: calc(50% - 12px);
-  padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+  margin-bottom: 14px; padding: 12px 14px;
   border: 1px solid var(--accent); border-radius: 10px;
-  background: rgba(13, 13, 13, .93);
-  backdrop-filter: blur(4px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+  background: var(--card);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
   font-size: 12px;
 }
 .bubble-panel-title { font-weight: 700; color: var(--ink); }
 .bubble-param {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 7px; border-radius: 6px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  padding: 4px 7px; border-radius: 6px;
   border: 1px solid transparent;
 }
 /* The armed param (bubbleEdit.param) is highlighted + focused. */
@@ -876,8 +868,21 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   width: 54px; margin: 0; padding: 3px 5px; font-size: 12px;
   background: #1a1a1a; color: var(--ink);
 }
-.bubble-param--dialogue { flex: 1 1 240px; }
-.bubble-param--dialogue input[type="text"] { flex: 1; min-width: 140px; margin: 0; padding: 4px 8px; font-size: 12px; }
+.bubble-dialogue-row { display: flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 0; }
+.bubble-dialogue-row textarea {
+  flex: 1; min-width: 0; margin: 0; padding: 4px 8px; font-size: 12px;
+  font-family: inherit; line-height: 1.35;
+  background: #1a1a1a; color: var(--ink); resize: vertical;
+}
+/* The B/I/U/S inline-marker buttons beside the dialogue (owner issue 12):
+   a small vertical stack to the right of the textarea. */
+.bubble-format-row { display: flex; flex-direction: column; gap: 3px; }
+.bubble-format-btn {
+  padding: 1px 6px; font-size: 11px; line-height: 1.4;
+  border: 1px solid var(--line); border-radius: 4px;
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.bubble-format-btn:hover { border-color: var(--accent); color: var(--accent); }
 .bubble-type-btn {
   padding: 3px 9px; font-size: 11px; font-weight: 600;
   border: 1px solid var(--line); border-radius: 999px;
@@ -923,3 +928,20 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   box-shadow: 0 0 0 3px var(--accent);
   outline: 2px dashed var(--accent); outline-offset: 4px;
 }
+
+/* B17 round 11 — the save cue next to the WORK NAME (the story-editor
+   pattern; the old preview-header bubble spans are gone). */
+.heading-saved { margin-left: 10px; font-weight: 600; font-size: 12px; color: var(--muted); }
+
+/* The broken-line bubble (owner issue 10) — greyed; its dialogue is the
+   error text (PARAMETER ERROR. FIX IN TEXT MODE.). */
+.bubble-body--error { fill: #cfcfcf; stroke: #8a8a8a; }
+.bubble-text--error { fill: #8a8a8a; }
+.bubble-shape--error { cursor: default; }
+/* The type-3 no-bubble's dialogue (owner issue 11) — bare text, no body. */
+.bubble-text--bare { fill: #111; }
+/* The carousel indicator (owner issue 9.1): a small `<i/N>` above the
+   active member + two transparent flip hits (‹ / ›). */
+.bubble-carousel-arrow { font-size: 3px; font-weight: 700; fill: #111; pointer-events: none; user-select: none; font-family: system-ui, sans-serif; }
+.bubble-carousel-count { font-size: 2.6px; fill: #111; pointer-events: none; user-select: none; font-family: system-ui, sans-serif; }
+.bubble-carousel-hit { fill: transparent; pointer-events: all; cursor: pointer; }

@@ -1365,10 +1365,22 @@ function normBubbleValue(v, min, max, def) {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
 }
 function normBubble(b) {
-  return {
-    type: (b.type === 2) ? 2 : 1,          // 1 = speech, 2 = thought
-    size: normBubbleValue(b.size, 1, 100, 40), // width, % of the MAX width (50u = half page)
-    fontsize: normBubbleValue(b.fontsize, 1, 100, 50), // text size 1-100 (50 = the 3.0 standard font)
+  // The key order is the lock-step wire contract shared with the client's
+  // clampBubble (bubbleView.js) and the dialect parse (textMode.js) — do not
+  // reorder. error/raw are present ONLY on a BROKEN bubble (a `>>` line that
+  // failed the full parse): its raw line round-trips verbatim so the owner
+  // can fix it in text mode.
+  const tailKind = (b.tail && typeof b.tail === 'object' && !Array.isArray(b.tail)
+    && (b.tail.kind === 'T' || b.tail.kind === 'C' || b.tail.kind === 't' || b.tail.kind === 'c')
+    && Number.isFinite(Number(b.tail.deg)))
+    ? String(b.tail.kind).toUpperCase()
+    : null;
+  const broken = b.error === true && typeof b.raw === 'string';
+  const out = {
+    type: (b.type === 2) ? 2 : (b.type === 3) ? 3 : 1, // 1 = speech, 2 = thought, 3 = no-bubble
+    size: normBubbleValue(b.size, 1, 200, 40), // width, % of the MAX width (50u = half page)
+    fontsize: normBubbleValue(b.fontsize, 1, 200, 50), // text size 1-200 (50 = the 3.0 standard font)
+    fmin: normBubbleValue(b.fmin, 1, 200, 30), // the shrink-to-fit FLOOR (font never shrinks below it)
     // x/y = the bottom-left ANCHOR, % of the page. They may run OUTSIDE
     // [0,100] (a generous [-100,200]) so a bubble overhangs ANY edge
     // SYMMETRICALLY (up to half a radius — the renderer re-clamps the center).
@@ -1378,13 +1390,15 @@ function normBubble(b) {
     h: normBubbleValue(b.h, 0.1, 1000, 1),
     rotation: normBubbleValue(b.rotation, 0, 360, 0),
     stroke: normBubbleValue(b.stroke, 0.1, 100, 1),
-    tail: (b.tail && typeof b.tail === 'object' && !Array.isArray(b.tail)
-      && (b.tail.kind === 'T' || b.tail.kind === 'C') && Number.isFinite(Number(b.tail.deg)))
-      ? { kind: b.tail.kind, deg: normBubbleValue(b.tail.deg, 0, 360, 0) }
-      : null,                                // null = NO tail (a plain ellipse)
+    tail: tailKind
+      ? { kind: tailKind, deg: normBubbleValue(b.tail.deg, 0, 360, 0) }
+      : null,                                // null = NO tail (a plain body)
     text: (typeof b.text === 'string') ? b.text : '',
-    orient: (b.orient === 'V') ? 'V' : 'H', // text orientation: H or V
+    orient: (typeof b.orient === 'string' && b.orient.toUpperCase() === 'V') ? 'V' : 'H',
+    car: normBubbleValue(b.car, 1, 1000, 1), // carousel index: 1 = new group, >1 continues
   };
+  if (broken) { out.error = true; out.raw = b.raw; }
+  return out;
 }
 function normBubbles(input) {
   if (input === undefined) return undefined; // absent → keep the row's value

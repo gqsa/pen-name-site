@@ -4,7 +4,7 @@ import ResizableSection from './ResizableSection.jsx'
 // the markdown the owner edits, parse it back to blocks, and build the applyDoc
 // target (the reorder + caption + placeholder reconciliation). toPlainText is
 // the copy button's "plain text" (the punctuation markup stripped).
-import { comicToMarkdown, markdownToBlocks, buildTargetDoc, toPlainText } from './textMode.js'
+import { comicToMarkdown, markdownToBlocks, buildTargetDoc, toPlainText, BUBBLE_ERROR_TEXT } from './textMode.js'
 // B17 substep 2 — the bubble geometry (pure, DOM-free): the closed-form
 // auto-fit (fitBubble), the tail path (tailGeom), the server-mirrored
 // normalizer (clampBubble) and the default bubble (the toolbar's "add").
@@ -40,6 +40,22 @@ function resizeCursor(dir) {
     case 'nw': case 'se': return 'nwse-resize'
     default: return 'pointer'
   }
+}
+
+// B17 round 11 — the RECT-BASED overlay hit test (owner issues 4.1 + 7):
+// `document.elementsFromPoint` misses the pointer-events:none overlay stack
+// (empty pages were un-droppable, cross-page drags never fired), so instead
+// of a DOM walk the pointer's page is the `.bubble-overlay` whose box
+// contains it. The overlay box IS the figure box (inset:0, no letterboxing),
+// so the rect test is exact — and it works for EMPTY pages too.
+function overlayAtPoint(x, y) {
+  const els = document.querySelectorAll('.bubble-overlay')
+  for (let i = els.length - 1; i >= 0; i--) {
+    const r = els[i].getBoundingClientRect()
+    if (r.width > 0 && r.height > 0
+      && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return els[i]
+  }
+  return null
 }
 
 // B2.5 — the comic editor — shell + dropzone/upload + drag-reorder + caption auto-save.
@@ -2994,14 +3010,159 @@ export default function ComicEditor({
   }, [bubbleEdit, findPage, applyBubbles])
   patchArmedRef.current = patchArmed
 
-  // B17 substep 2 (revised, pt 14b) — the DROPPER's drop: append the default
-  // bubble (size 40 — the owner's "2–3× larger" default) with its CENTER at
-  // the pointer's point (ux, uy) on pageId; the anchor (bottom-left)
-  // re-derives, half-radius clamped exactly like fitBubble does. A drop ARMS
-  // the new bubble (param 8, dialogue) so the user can type immediately
-  // (owner pt 2/3 — "drop and type"); any previously-armed bubble is
-  // committed first (its edits are saved). Drop mode STAYS on (click
-  // repeatedly to add bubbles anywhere until Esc / click off / re-click).
+  // B17 round 11 (owner issue 2 + 11) — type switching COERCES the tail KIND
+  // to follow the body (speech → pointy merged T tail geometry, thought →
+  // the 3 tapering-circle C tail). The owner's chosen ANGLE is preserved; a
+  // bubble whose tail field is empty stays tail-less (the field is a real
+  // state, not a render fallback).
+  const setArmedType = useCallback((t) => {
+    const b = armedBubble
+    const patch = { type: t }
+    if (b && b.tail && (t === 1 || t === 2)) patch.tail = { kind: t === 1 ? 'T' : 'C', deg: b.tail.deg }
+    patchArmed(patch)
+  }, [armedBubble, patchArmed])
+  const setArmedTypeRef = useRef(null)
+  setArmedTypeRef.current = setArmedType
+
+  // B17 round 11 (owner issue 9.2) — pxPerUnit: the rendered preview width
+  // per 1 unit (figure width / 100). The closed-form fit needs the pixel
+  // scale to express the 10px stroke inset in units (mu = 10 / ppu). The
+  // preview window is ResizeObserved (every figure renders at its full
+  // width); fallback 5 (= a 500px figure) until the first measurement.
+  const [pxPerUnit, setPxPerUnit] = useState(5)
+  const pxPerUnitRef = useRef(5)
+  const pxPerUnitObservedRef = useRef(null)
+  useEffect(() => {
+    const el = previewRef.current
+    if (!el) { pxPerUnitObservedRef.current = null; return undefined }
+    if (pxPerUnitObservedRef.current === el) return undefined
+    pxPerUnitObservedRef.current = el
+    const update = () => {
+      const w = el.getBoundingClientRect().width
+      if (w > 10) {
+        const v = Math.round((w / 100) * 10000) / 10000
+        if (Math.abs(pxPerUnitRef.current - v) > 0.0001) { pxPerUnitRef.current = v; setPxPerUnit(v) }
+      }
+    }
+    update()
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      if (pxPerUnitObservedRef.current === el) pxPerUnitObservedRef.current = null
+    }
+  })
+
+  // B17 round 11 (owner issue 9.1) — the carousel: a `car`-grouped run of
+  // bubbles (page order — car 1 starts a group, car > 1 continues the
+  // open one) is a "carousel": only the ACTIVE member renders (on top),
+  // and groups of 2+ show the `<i/N>` indicator on the active bubble;
+  // clicking `<` / `>` flips which member is on top. The active index is
+  // TRANSIENT UI state (keyed `${pageId}:${firstIdx}`, default first,
+  // clamped) — it is never persisted; the owner flips per viewing.
+  const [carouselState, setCarouselState] = useState({})
+  const flipCarousel = useCallback((pageId, first, dir) => {
+    setCarouselState(prev => {
+      const key = `${pageId}:${first}`
+      const page = (pagesRef.current || []).find(p => p.id === pageId)
+      const arr = page ? (page.bubbles || []) : []
+      const idx = []
+      for (let i = first; i < arr.length; i++) {
+        if (i !== first && (Number(arr[i].car) || 1) === 1) break
+        idx.push(i)
+      }
+      if (idx.length < 2) return prev
+      const cur = prev[key] != null ? prev[key] : 0
+      const next = ((cur + dir) % idx.length + idx.length) % idx.length
+      return { ...prev, [key]: next }
+    })
+  }, [])
+
+  // B17 round 11 (owner issue 9.1) — the DIALOGUE setter with the
+  // auto-split: fit the new text into the armed bubble (the closed form).
+  // If it still overflows AT THE MIN FONT (fmin), the armed bubble keeps
+  // the maximal fitting PREFIX and the remainder lands in an exact
+  // copy-bubble (same details, car + 1 — so the carousel indicator
+  // appears automatically) appended right after it, and THAT bubble
+  // becomes armed, so the owner keeps typing into the newest bubble.
+  // Nothing mutates the preview directly (the split lands through
+  // applyBubbles, like every other edit).
+  const setArmedText = useCallback((value) => {
+    const ed = bubbleEditRef.current
+    if (!ed) return
+    const page = (pagesRef.current || []).find(p => p.id === ed.pageId)
+    const cur = page ? (page.bubbles || []) : []
+    const b = cur[ed.index]
+    if (!b) return
+    const geo = fitBubble({ ...b, text: value }, 100, pageHFor(ed.pageId), pxPerUnitRef.current)
+    if (geo.overflowText) {
+      const kept = geo.keptText || ''
+      const sibling = clampBubble({ ...b, car: (Number(b.car) || 1) + 1, text: geo.overflowText })
+      const next = cur.map((x, i) => (i === ed.index ? clampBubble({ ...x, text: kept }) : x))
+      next.splice(ed.index + 1, 0, sibling)
+      applyBubbles(ed.pageId, next)
+      // Arm the NEW bubble (param 8) and force the focus effect to move
+      // the caret there (the same two-ref dance dropBubbleAt uses).
+      bubbleClickArmRef.current = false
+      bubblePrevParamRef.current = null
+      setBubbleEdit({ pageId: ed.pageId, index: ed.index + 1, param: 8 })
+    } else {
+      patchArmedRef.current({ text: value })
+    }
+  }, [applyBubbles, pageHFor])
+
+  // B17 round 11 (owner issue 12) — the B/I/U/S buttons beside the
+  // dialogue: wrap (or unwrap) the HIGHLIGHTED text in the inline markers
+  // `*` / `/` / `_` / `~` (bold / italic / underline / strikethrough).
+  // No selection → insert an empty pair at the caret. The markers are
+  // just text — the renderer (parseInline in bubbleView.js) pairs them
+  // per kind, so the preview styles live, and the markdown round-trip
+  // keeps the markers verbatim.
+  const bubbleDialogueRef = useRef(null)
+  const applyInlineMarker = useCallback((marker) => {
+    const ta = bubbleDialogueRef.current
+    const ed = bubbleEditRef.current
+    if (!ta || !ed) return
+    const s = ta.selectionStart != null ? ta.selectionStart : 0
+    const en = ta.selectionEnd != null ? ta.selectionEnd : 0
+    const v = ta.value
+    const sel = v.slice(s, en)
+    let next, ns, ne
+    if (sel === '') {
+      next = v.slice(0, s) + marker + marker + v.slice(en)
+      ns = s + 1
+      ne = s + 1
+    } else if (sel.length >= 2 && sel.startsWith(marker) && sel.endsWith(marker)) {
+      next = v.slice(0, s) + sel.slice(1, -1) + v.slice(en)
+      ns = s
+      ne = s + sel.length - 2
+    } else {
+      next = v.slice(0, s) + marker + sel + marker + v.slice(en)
+      ns = s
+      ne = en + 2
+    }
+    setArmedText(next)
+    // Restore the selection to the (now wrapped) content once the state
+    // round-trip re-renders the textarea (same DOM node → focus kept).
+    requestAnimationFrame(() => {
+      const t = bubbleDialogueRef.current
+      if (t && t === document.activeElement) t.setSelectionRange(ns, ne)
+    })
+  }, [setArmedText])
+
+  // B17 round 11 (owner issue 8) — the DROPPER's drop: append the default
+  // bubble at SIZE 60 (the owner's new drop default — DEFAULT_BUBBLE stays
+  // 40 for the wire) with a DOWN speech tail (T270 — a dropped speech bubble
+  // points at the speaker by default; the type switch in the panel re-coerces
+  // the kind), its CENTER at the pointer's point (ux, uy) on pageId; the
+  // anchor (bottom-left) re-derives, half-radius clamped exactly like
+  // fitBubble does. A drop ARMS the new bubble (param 8, dialogue) so the
+  // user can type immediately (owner pt 2/3 — "drop and type"); any
+  // previously-armed bubble is committed first (its edits are saved). Drop
+  // mode STAYS on (click repeatedly to add bubbles anywhere until
+  // Esc / click off / re-click — owner issue 4.1).
+  const DROP_BUBBLE_SIZE = 60
   const dropBubbleAt = useCallback((pageId, ux, uy) => {
     // Commit any armed bubble first (its edits are saved before we move on).
     const armed = bubbleEditRef.current
@@ -3009,13 +3170,13 @@ export default function ComicEditor({
     const page = findPage(pageId)
     if (!page) return
     const pageH = pageHFor(pageId)
-    const rx = radiusFromSize(DEFAULT_BUBBLE.size)
+    const rx = radiusFromSize(DROP_BUBBLE_SIZE)
     const ry = Math.max(0.2, rx * (DEFAULT_BUBBLE.h / DEFAULT_BUBBLE.w))
     const cx = Math.min(Math.max(ux, 0.5 * rx), 100 - 0.5 * rx)
     const cy = Math.min(Math.max(uy, 0.5 * ry), pageH - 0.5 * ry)
     const x = Math.round(Math.min(100, Math.max(0, cx - rx)) * 10) / 10
     const y = Math.round(Math.min(100, Math.max(0, (1 - (cy + ry) / pageH) * 100)) * 10) / 10
-    const bubble = { ...DEFAULT_BUBBLE, x, y }
+    const bubble = { ...DEFAULT_BUBBLE, size: DROP_BUBBLE_SIZE, tail: { kind: 'T', deg: 270 }, x, y }
     const cur = page.bubbles || []
     const newIdx = cur.length
     const next = [...cur, bubble]
@@ -3057,16 +3218,12 @@ export default function ComicEditor({
   // via its own onClick (this effect's click handler ignores it).
   useEffect(() => {
     if (!bubbleDropMode) return undefined
-    const overlayAt = (ev) => {
-      const els = document.elementsFromPoint(ev.clientX, ev.clientY) || []
-      for (let i = 0; i < els.length; i++) {
-        if (els[i] && els[i].closest) {
-          const o = els[i].closest('.bubble-overlay')
-          if (o) return o
-        }
-      }
-      return null
-    }
+    // Rect-based hit test (owner 4.1): the old elementsFromPoint walk missed
+    // the pointer-events:none overlays — clicks "on" a page landed on the
+    // image underneath and the drop silently failed (no >1 bubble possible).
+    // The ghost is driven by the same test, so the crosshair and the drop
+    // agree on where a bubble would land.
+    const overlayAt = (ev) => overlayAtPoint(ev.clientX, ev.clientY)
     const onMove = (e) => {
       const o = overlayAt(e)
       if (!o) { setDropGhost(null); return }
@@ -3150,7 +3307,7 @@ export default function ComicEditor({
     const rect = overlay.getBoundingClientRect()
     if (!rect.width || !rect.height) return
     const pageH = pageHFor(pageId)
-    const geo = fitBubble(b, 100, pageH)
+    const geo = fitBubble(b, 100, pageH, pxPerUnitRef.current)
     // The pointer in the overlay's unit space (the overlay box IS the image's
     // visible box — .preview-thumb keeps its element at the image's aspect,
     // so inset:0 maps 1:1).
@@ -3199,7 +3356,7 @@ export default function ComicEditor({
     const rect = overlay.getBoundingClientRect()
     if (!rect.width || !rect.height) return
     const pageH = pageHFor(pageId)
-    const geo = fitBubble(b, 100, pageH)
+    const geo = fitBubble(b, 100, pageH, pxPerUnitRef.current)
     const ux = ((e.clientX - rect.left) / rect.width) * 100
     const uy = ((e.clientY - rect.top) / rect.height) * pageH
     if (pointInStrokeBand(ux, uy, b, geo)) {
@@ -3246,7 +3403,7 @@ export default function ComicEditor({
       const dist = Math.hypot(ux - d.center0.cx, uy - d.center0.cy)
       if (dist < 0.5 || d.startDist < 0.5) return
       const k = dist / d.startDist
-      const size = Math.min(100, Math.max(1,
+      const size = Math.min(200, Math.max(1,
         Math.round(d.startSize * k * 10) / 10))
       if (size === (b0.size || DEFAULT_BUBBLE.size)) return
       const next = (page.bubbles || []).map((bb, i) =>
@@ -3255,27 +3412,23 @@ export default function ComicEditor({
       return
     }
     // ---- MOVE: overhang of up to HALF a radius is allowed (the owner's
-    // pt 12); beyond that the center is clamped and — if the pointer is
-    // over ANOTHER page — the bubble reassigns instead (below).
-    const cx = Math.min(Math.max(ux, 0.5 * d.rx), 100 - 0.5 * d.rx)
-    const cy = Math.min(Math.max(uy, 0.5 * d.ry), d.pageH - 0.5 * d.ry)
-    const x = Math.round((cx - d.rx) * 10) / 10
-    const y = Math.round((1 - (cy + d.ry) / d.pageH) * 1000) / 10
-    // Cross-page: the topmost overlay under the pointer. elementFromPoint
-    // SKIPS the pointer-events:none overlay stack, so walk elementsFromPoint
-    // (the owner's pt 11 — cross-page drag never fired).
-    let overlay = null
-    const els = document.elementsFromPoint(e.clientX, e.clientY)
-    for (let i = 0; i < els.length && !overlay; i++) {
-      if (els[i] && els[i].closest) overlay = els[i].closest('.bubble-overlay')
-    }
-    const targetId = overlay ? Number(overlay.getAttribute('data-page-id')) : null
+    // pt 12); beyond that the center is clamped. If the pointer is over
+    // ANOTHER page, the bubble REASSIGNS (owner issue 7 — "I still can't
+    // drag a bubble to another page"): removed from the source's bubbles,
+    // appended to the target's (its markdown entry then sits below THAT page
+    // — the per-page text-mode round-trip does the move), and the drag's
+    // reference frame (rect + pageH) switches to the TARGET overlay so the
+    // pointer maps into the target's unit space (pages may have different
+    // aspect ratios). overlayAtPoint (rect test) replaces the
+    // elementsFromPoint walk, which skipped the pointer-events:none stack.
+    const targetOverlay = overlayAtPoint(e.clientX, e.clientY)
+    const targetId = targetOverlay ? Number(targetOverlay.getAttribute('data-page-id')) : null
     if (targetId != null && targetId !== d.pageId) {
       const srcPage = findPage(d.pageId)
       const srcArr = srcPage ? (srcPage.bubbles || []) : []
       const b = srcArr[d.index]
       if (b) {
-        const movedBubble = { ...clampBubble(b), x, y }
+        const movedBubble = { ...clampBubble(b) }
         const dstPage = findPage(targetId)
         const newIdx = dstPage ? (dstPage.bubbles || []).length : 0
         setPages(prev => prev.map(pg => {
@@ -3289,11 +3442,20 @@ export default function ComicEditor({
         d.pageId = targetId
         d.index = newIdx
         d.affected.add(targetId)
-        setBubbleTargetPageId(targetId)
+        const tr = targetOverlay.getBoundingClientRect()
+        if (tr.width > 0 && tr.height > 0) d.rect = tr
+        d.pageH = pageHFor(targetId)
       }
-    } else {
-      setBubbleTargetPageId(targetId)
     }
+    setBubbleTargetPageId(targetId)
+    // The pointer in the CURRENT page's unit space (the target's after a
+    // reassign this very move — d.rect/d.pageH were switched above).
+    const mux = ((e.clientX - d.rect.left) / d.rect.width) * 100
+    const muy = ((e.clientY - d.rect.top) / d.rect.height) * d.pageH
+    const cx = Math.min(Math.max(mux, 0.5 * d.rx), 100 - 0.5 * d.rx)
+    const cy = Math.min(Math.max(muy, 0.5 * d.ry), d.pageH - 0.5 * d.ry)
+    const x = Math.round((cx - d.rx) * 10) / 10
+    const y = Math.round((1 - (cy + d.ry) / d.pageH) * 1000) / 10
     // Reposition at the CURRENT page/index (after a reassign, the new one).
     const page = findPage(d.pageId)
     const arr = page ? (page.bubbles || []) : []
@@ -3420,7 +3582,8 @@ export default function ComicEditor({
         if (bubbleEdit.param === 0) {
           e.preventDefault()
           e.stopPropagation()
-          if (patchArmedRef.current) patchArmedRef.current({ type: v })
+          // setArmedType (not a raw patch) so the tail KIND follows the body.
+          if (setArmedTypeRef.current) setArmedTypeRef.current(v)
         } else if (bubbleEdit.param === 7) {
           e.preventDefault()
           e.stopPropagation()
@@ -4646,6 +4809,312 @@ export default function ComicEditor({
       <div className="comic-split">
         {/* LEFT — the editor pane: comic select + create form + dropzone + page list. */}
         <div className="comic-left">
+         {/* B17 round 11 (owner issue 1) — the armed bubble's editor: a
+             REGULAR in-flow panel at the TOP of the left pane (above the
+             tiles, left of the preview). It REPLACES the comic pickers
+             while a bubble is armed (select / theme / dropzone are hidden)
+             and is GONE the moment no bubble is armed — no hover popup, no
+             absolute overlay (the old popup covered the preview and ate
+             the dropper's clicks — the "can't drop more than one bubble"
+             bug). NINE params, Tab / Shift+Tab walk 0..8 (type → size →
+             font → x/y → W:H → rotation → tail → H/V → dialogue); Tab
+             WRAPS dialogue → type; Esc + click-away commit + disarm
+             (commitBubbles flushes the debounce). 1/2 is CONTEXT-
+             DEPENDENT (param 0 = type, param 7 = H/V). × removes the
+             bubble (one undo entry covers the armed session). */}
+         {armedBubble ? (
+           <div className="bubble-panel" role="group" aria-label="Bubble editor">
+             <span className="bubble-panel-title">
+               Bubble {bubbleEdit.index + 1}{armedBubbleCount > 1 ? ` / ${armedBubbleCount}` : ''}
+             </span>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 0 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(0)}
+             >
+               <span className="bubble-param-label" title="Type (keys 1 / 2 when this param is armed)">Type</span>
+               <button
+                 ref={el => { bubbleParamRefs.current[0] = el }}
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.type === 1 ? ' bubble-type-btn--on' : '')}
+                 title="Speech (key 1) — pointy merged tail"
+                 onClick={() => setArmedType(1)}
+               >Speech</button>
+               <button
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.type === 2 ? ' bubble-type-btn--on' : '')}
+                 title="Thought (key 2) — cloud body, 3 tapering circles"
+                 onClick={() => setArmedType(2)}
+               >Thought</button>
+               <button
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.type === 3 ? ' bubble-type-btn--on' : '')}
+                 title="No-bubble (type 3) — the dialogue renders bare, no body or tail"
+                 onClick={() => setArmedType(3)}
+               >No-bubble</button>
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 1 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(1)}
+             >
+               <span className="bubble-param-label" title="Size, 1–200 (a % of the max width); you can also drag the bubble's OUTLINE to resize">Size</span>
+               <input
+                 ref={el => { bubbleParamRefs.current[1] = el }}
+                 type="range" min="1" max="200" step="1"
+                 value={armedBubble.size}
+                 onChange={e => patchArmed({ size: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="1" max="200" step="1"
+                 value={armedBubble.size}
+                 onChange={e => patchArmed({ size: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 2 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(2)}
+             >
+               <span className="bubble-param-label" title="Font (default text size) / Min (the shrink floor) — 1–200 each; long text shrinks from Font toward Min, and at Min MORE text splits into a copy-bubble (car + 1)">Font</span>
+               <input
+                 ref={el => { bubbleParamRefs.current[2] = el }}
+                 type="range" min="1" max="200" step="1"
+                 value={armedBubble.fontsize}
+                 onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="1" max="200" step="1"
+                 value={armedBubble.fontsize}
+                 onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+               <span className="bubble-param-label" title="Min — the shrink floor (fmin); at Min the text stops shrinking and splits">Min</span>
+               <input
+                 type="range" min="1" max="200" step="1"
+                 value={armedBubble.fmin}
+                 onChange={e => patchArmed({ fmin: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="1" max="200" step="1"
+                 value={armedBubble.fmin}
+                 onChange={e => patchArmed({ fmin: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 3 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(3)}
+             >
+               <span className="bubble-param-label">X</span>
+               <input
+                 ref={el => { bubbleParamRefs.current[3] = el }}
+                 type="range" min="-100" max="200" step="1"
+                 value={armedBubble.x}
+                 onChange={e => patchArmed({ x: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="-100" max="200" step="1"
+                 value={armedBubble.x}
+                 onChange={e => patchArmed({ x: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+               <span className="bubble-param-label">Y</span>
+               <input
+                 type="range" min="-100" max="200" step="1"
+                 value={armedBubble.y}
+                 onChange={e => patchArmed({ y: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="-100" max="200" step="1"
+                 value={armedBubble.y}
+                 onChange={e => patchArmed({ y: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 4 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(4)}
+             >
+               <span className="bubble-param-label" title="Aspect ratio (width : height)">W : H</span>
+               <input
+                 ref={el => { bubbleWRef.current = el; bubbleParamRefs.current[4] = el }}
+                 type="number" min="0.1" max="1000" step="0.1"
+                 value={armedBubble.w}
+                 onChange={e => patchArmed({ w: Number(e.target.value) })}
+                 onKeyDown={e => {
+                   if (e.key === 'Enter') {
+                     e.preventDefault()
+                     e.stopPropagation()
+                     if (bubbleHRef.current) bubbleHRef.current.focus()
+                   }
+                 }}
+               />
+               <span aria-hidden="true">:</span>
+               <input
+                 ref={el => { bubbleHRef.current = el }}
+                 type="number" min="0.1" max="1000" step="0.1"
+                 value={armedBubble.h}
+                 onChange={e => patchArmed({ h: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 5 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(5)}
+             >
+               <span className="bubble-param-label" title="Rotation, degrees (CCW positive)">Rotation</span>
+               <input
+                 ref={el => { bubbleParamRefs.current[5] = el }}
+                 type="range" min="0" max="360" step="1"
+                 value={armedBubble.rotation}
+                 onChange={e => patchArmed({ rotation: Number(e.target.value) })}
+               />
+               <input
+                 type="number" min="0" max="360" step="1"
+                 value={armedBubble.rotation}
+                 onChange={e => patchArmed({ rotation: Number(e.target.value) })}
+                 onKeyDown={onBubbleFieldKeyDown}
+               />
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 6 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(6)}
+             >
+               <span className="bubble-param-label" title="Tail — T = triangle OUT, C = CUT-IN (both read the dial)">Tail</span>
+               <button
+                 ref={el => { bubbleParamRefs.current[6] = el }}
+                 type="button"
+                 className={'bubble-type-btn' + (!armedBubble.tail ? ' bubble-type-btn--on' : '')}
+                 title="No tail"
+                 onClick={() => patchArmed({ tail: null })}
+               >None</button>
+               <button
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.tail && armedBubble.tail.kind === 'T' ? ' bubble-type-btn--on' : '')}
+                 title="Triangle OUT of the bubble"
+                 onClick={() => patchArmed({ tail: { kind: 'T', deg: (armedBubble.tail && armedBubble.tail.deg) || 270 } })}
+               >T</button>
+               <button
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.tail && armedBubble.tail.kind === 'C' ? ' bubble-type-btn--on' : '')}
+                 title="CUT-IN into the bubble"
+                 onClick={() => patchArmed({ tail: { kind: 'C', deg: (armedBubble.tail && armedBubble.tail.deg) || 270 } })}
+               >C</button>
+               <span className="bubble-dial-wrap" title="Tail angle — drag the handle (0° right, 90° up)">
+                 <svg
+                   className="bubble-dial" viewBox="-52 -52 104 104" width="56" height="56"
+                   onPointerDown={onDialDown}
+                   role="slider" aria-label="Tail angle"
+                   aria-valuemin="0" aria-valuemax="360"
+                   aria-valuenow={(armedBubble.tail && armedBubble.tail.deg) || 0}
+                 >
+                   <circle r="48" className="bubble-dial-face" />
+                   <circle r="30" className="bubble-dial-ring" />
+                   {[0, 90, 180, 270].map(deg => {
+                     const rad = (deg * Math.PI) / 180
+                     return (
+                       <line
+                         key={deg}
+                         x1={48 * Math.cos(rad)} y1={-48 * Math.sin(rad)}
+                         x2={52 * Math.cos(rad)} y2={-52 * Math.sin(rad)}
+                         className="bubble-dial-tick"
+                       />
+                     )
+                   })}
+                   {(() => {
+                     const deg = (armedBubble.tail && armedBubble.tail.deg) || 0
+                     const rad = (deg * Math.PI) / 180
+                     const hx = 38 * Math.cos(rad)
+                     const hy = -38 * Math.sin(rad)
+                     return (
+                       <g>
+                         <line x1="0" y1="0" x2={hx} y2={hy} className="bubble-dial-arm" />
+                         <circle cx={hx} cy={hy} r="9" className="bubble-dial-handle" />
+                       </g>
+                     )
+                   })()}
+                 </svg>
+                 <input
+                   type="number" min="0" max="360" step="1"
+                   value={(armedBubble.tail && armedBubble.tail.deg) || 0}
+                   onChange={e => {
+                     const deg = Math.min(360, Math.max(0, Number(e.target.value)))
+                     const kind = (armedBubble.tail && (armedBubble.tail.kind === 'T' || armedBubble.tail.kind === 'C'))
+                       ? armedBubble.tail.kind : 'T'
+                     patchArmed({ tail: { kind, deg } })
+                   }}
+                   onKeyDown={onBubbleFieldKeyDown}
+                 />
+               </span>
+             </div>
+
+             <div
+               className={'bubble-param' + (bubbleEdit.param === 7 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(7)}
+             >
+               <span className="bubble-param-label" title="Text orientation — Horizontal / Vertical (keys 1 / 2 when this param is armed)">Text</span>
+               <button
+                 ref={el => { bubbleParamRefs.current[7] = el }}
+                 type="button"
+                 className={'bubble-type-btn' + ((armedBubble.orient || 'H') === 'H' ? ' bubble-type-btn--on' : '')}
+                 title="Horizontal text (key 1)"
+                 onClick={() => patchArmed({ orient: 'H' })}
+               >Horizontal</button>
+               <button
+                 type="button"
+                 className={'bubble-type-btn' + (armedBubble.orient === 'V' ? ' bubble-type-btn--on' : '')}
+                 title="Vertical text (key 2)"
+                 onClick={() => patchArmed({ orient: 'V' })}
+               >Vertical</button>
+             </div>
+
+             <div
+               className={'bubble-param bubble-param--dialogue' + (bubbleEdit.param === 8 ? ' bubble-param--armed' : '')}
+               onFocusCapture={() => armParam(8)}
+             >
+               <span className="bubble-param-label" title="The bubble's dialogue — B / I / U / S wrap the highlighted text in the inline markers * / / _ / ~ (bold, italic, underline, strikethrough); Enter commits + disarms">Dialogue</span>
+               <div className="bubble-dialogue-row">
+                 <textarea
+                   ref={el => { bubbleParamRefs.current[8] = el; bubbleDialogueRef.current = el }}
+                   rows={2}
+                   value={armedBubble.text}
+                   placeholder="… (empty = a bare bubble)"
+                   onChange={e => setArmedText(e.target.value)}
+                   onKeyDown={e => {
+                     if (e.key === 'Enter') {
+                       e.preventDefault()
+                       e.stopPropagation()
+                       disarmBubble(bubbleEdit.pageId)
+                     }
+                   }}
+                 />
+                 <div className="bubble-format-row">
+                   <button type="button" tabIndex={-1} className="bubble-format-btn" title="Bold — wrap the highlighted text in *" aria-label="Bold" onClick={() => applyInlineMarker('*')}><b>B</b></button>
+                   <button type="button" tabIndex={-1} className="bubble-format-btn" title="Italic — wrap the highlighted text in /" aria-label="Italic" onClick={() => applyInlineMarker('/')}><i>I</i></button>
+                   <button type="button" tabIndex={-1} className="bubble-format-btn" title="Underline — wrap the highlighted text in _" aria-label="Underline" onClick={() => applyInlineMarker('_')}><u>U</u></button>
+                   <button type="button" tabIndex={-1} className="bubble-format-btn" title="Strikethrough — wrap the highlighted text in ~" aria-label="Strikethrough" onClick={() => applyInlineMarker('~')}><s>S</s></button>
+                 </div>
+               </div>
+             </div>
+
+             <button
+               type="button"
+               className="bubble-remove-btn"
+               title="Remove this bubble (Esc also commits + disarms)"
+               onClick={() => removeBubble(bubbleEdit.pageId, bubbleEdit.index)}
+             >× Remove</button>
+             {bubbleSave === 'error' ? (
+               <span className="bubble-panel-error" role="alert">{bubbleError || 'Bubble save failed'}</span>
+             ) : null}
+           </div>
+         ) : null}
+         {!armedBubble ? (<>
           <label htmlFor="comic-select">Comic</label>
           {/* B18 round 6, issue 7 — the unsaved comic is RED the moment it
               shows, not only on hover. Native <select> dropdowns largely
@@ -4820,6 +5289,7 @@ export default function ComicEditor({
               </span>
             )}
           </div>
+         </>) : null}
           <input
             ref={fileInputRef}
             type="file"
@@ -4852,6 +5322,8 @@ export default function ComicEditor({
               <h3 className="heading-title">
                 {(textMode ? 'Text' : 'Media') + ' — ' + (selectedComic ? selectedComic.title : 'Untitled')}
                 {reordering ? <span className="muted" style={{ fontWeight: 400 }}> — reordering…</span> : null}
+                {bubbleSave === 'saving' ? <span className="heading-saved" role="status">Saving…</span> : null}
+                {bubbleSave === 'saved' ? <span className="heading-saved" role="status">Saved</span> : null}
               </h3>
               <div className="heading-controls">
               <div className="heading-left">
@@ -5173,294 +5645,8 @@ export default function ComicEditor({
               {captionSave === 'saved' ? (
                 <span className="caption-status muted" role="status">Caption saved</span>
               ) : null}
-              {bubbleSave === 'saving' ? (
-                <span className="caption-status muted" role="status">Saving bubble…</span>
-              ) : null}
-              {bubbleSave === 'saved' ? (
-                <span className="caption-status muted" role="status">Bubble saved</span>
-              ) : null}
-              {bubbleSave === 'error' ? (
-                <span className="caption-status caption-status--error" role="alert">
-                  {bubbleError || 'Bubble save failed'}
-                </span>
-              ) : null}
             </span>
           </h3>
-          {/* B17 substep 2 (revised, owner pt 1/2) — the armed bubble's
-              editor: an ABSOLUTE panel over the comic area (LEFT — it never
-              covers the preview), visible ONLY while a bubble is armed (the
-              hover/grace popup logic is gone). NINE params, Tab / Shift+Tab
-              walk 0..8 (type → size → fontsize → x/y → W:H → rotation →
-              tail → H/V → dialogue); Tab WRAPS dialogue → type; Esc +
-              click-away commit + disarm (commitBubbles flushes the debounce).
-              1/2 is CONTEXT-DEPENDENT (param 0 = type, param 7 = H/V). ×
-              removes the bubble (one undo entry covers the armed session). */}
-          {armedBubble ? (
-            <div className="bubble-panel" role="group" aria-label="Bubble editor">
-              <span className="bubble-panel-title">
-                Bubble {bubbleEdit.index + 1}{armedBubbleCount > 1 ? ` / ${armedBubbleCount}` : ''}
-              </span>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 0 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(0)}
-              >
-                <span className="bubble-param-label" title="Type (keys 1 / 2 when this param is armed)">Type</span>
-                <button
-                  ref={el => { bubbleParamRefs.current[0] = el }}
-                  type="button"
-                  className={'bubble-type-btn' + (armedBubble.type === 1 ? ' bubble-type-btn--on' : '')}
-                  title="Speech (key 1)"
-                  onClick={() => patchArmed({ type: 1 })}
-                >Speech</button>
-                <button
-                  type="button"
-                  className={'bubble-type-btn' + (armedBubble.type === 2 ? ' bubble-type-btn--on' : '')}
-                  title="Thought (key 2)"
-                  onClick={() => patchArmed({ type: 2 })}
-                >Thought</button>
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 1 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(1)}
-              >
-                <span className="bubble-param-label" title="Size, 1–100 (a % of the max width); you can also drag the bubble's OUTLINE to resize">Size</span>
-                <input
-                  ref={el => { bubbleParamRefs.current[1] = el }}
-                  type="range" min="1" max="100" step="1"
-                  value={armedBubble.size}
-                  onChange={e => patchArmed({ size: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="1" max="100" step="1"
-                  value={armedBubble.size}
-                  onChange={e => patchArmed({ size: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 2 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(2)}
-              >
-                <span className="bubble-param-label" title="Text size, 1–100 (50 = the standard 3.0 font); long text still shrinks-to-fit">Font</span>
-                <input
-                  ref={el => { bubbleParamRefs.current[2] = el }}
-                  type="range" min="1" max="100" step="1"
-                  value={armedBubble.fontsize}
-                  onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="1" max="100" step="1"
-                  value={armedBubble.fontsize}
-                  onChange={e => patchArmed({ fontsize: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 3 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(3)}
-              >
-                <span className="bubble-param-label">X</span>
-                <input
-                  ref={el => { bubbleParamRefs.current[3] = el }}
-                  type="range" min="-100" max="200" step="1"
-                  value={armedBubble.x}
-                  onChange={e => patchArmed({ x: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="-100" max="200" step="1"
-                  value={armedBubble.x}
-                  onChange={e => patchArmed({ x: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-                <span className="bubble-param-label">Y</span>
-                <input
-                  type="range" min="-100" max="200" step="1"
-                  value={armedBubble.y}
-                  onChange={e => patchArmed({ y: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="-100" max="200" step="1"
-                  value={armedBubble.y}
-                  onChange={e => patchArmed({ y: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 4 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(4)}
-              >
-                <span className="bubble-param-label" title="Aspect ratio (width : height)">W : H</span>
-                <input
-                  ref={el => { bubbleWRef.current = el; bubbleParamRefs.current[4] = el }}
-                  type="number" min="0.1" max="1000" step="0.1"
-                  value={armedBubble.w}
-                  onChange={e => patchArmed({ w: Number(e.target.value) })}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      if (bubbleHRef.current) bubbleHRef.current.focus()
-                    }
-                  }}
-                />
-                <span aria-hidden="true">:</span>
-                <input
-                  ref={el => { bubbleHRef.current = el }}
-                  type="number" min="0.1" max="1000" step="0.1"
-                  value={armedBubble.h}
-                  onChange={e => patchArmed({ h: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 5 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(5)}
-              >
-                <span className="bubble-param-label" title="Rotation, degrees (CCW positive)">Rotation</span>
-                <input
-                  ref={el => { bubbleParamRefs.current[5] = el }}
-                  type="range" min="0" max="360" step="1"
-                  value={armedBubble.rotation}
-                  onChange={e => patchArmed({ rotation: Number(e.target.value) })}
-                />
-                <input
-                  type="number" min="0" max="360" step="1"
-                  value={armedBubble.rotation}
-                  onChange={e => patchArmed({ rotation: Number(e.target.value) })}
-                  onKeyDown={onBubbleFieldKeyDown}
-                />
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 6 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(6)}
-              >
-                <span className="bubble-param-label" title="Tail — T = triangle OUT, C = CUT-IN (both read the dial)">Tail</span>
-                <button
-                  ref={el => { bubbleParamRefs.current[6] = el }}
-                  type="button"
-                  className={'bubble-type-btn' + (!armedBubble.tail ? ' bubble-type-btn--on' : '')}
-                  title="No tail"
-                  onClick={() => patchArmed({ tail: null })}
-                >None</button>
-                <button
-                  type="button"
-                  className={'bubble-type-btn' + (armedBubble.tail && armedBubble.tail.kind === 'T' ? ' bubble-type-btn--on' : '')}
-                  title="Triangle OUT of the bubble"
-                  onClick={() => patchArmed({ tail: { kind: 'T', deg: (armedBubble.tail && armedBubble.tail.deg) || 270 } })}
-                >T</button>
-                <button
-                  type="button"
-                  className={'bubble-type-btn' + (armedBubble.tail && armedBubble.tail.kind === 'C' ? ' bubble-type-btn--on' : '')}
-                  title="CUT-IN into the bubble"
-                  onClick={() => patchArmed({ tail: { kind: 'C', deg: (armedBubble.tail && armedBubble.tail.deg) || 270 } })}
-                >C</button>
-                <span className="bubble-dial-wrap" title="Tail angle — drag the handle (0° right, 90° up)">
-                  <svg
-                    className="bubble-dial" viewBox="-52 -52 104 104" width="56" height="56"
-                    onPointerDown={onDialDown}
-                    role="slider" aria-label="Tail angle"
-                    aria-valuemin="0" aria-valuemax="360"
-                    aria-valuenow={(armedBubble.tail && armedBubble.tail.deg) || 0}
-                  >
-                    <circle r="48" className="bubble-dial-face" />
-                    <circle r="30" className="bubble-dial-ring" />
-                    {[0, 90, 180, 270].map(deg => {
-                      const rad = (deg * Math.PI) / 180
-                      return (
-                        <line
-                          key={deg}
-                          x1={48 * Math.cos(rad)} y1={-48 * Math.sin(rad)}
-                          x2={52 * Math.cos(rad)} y2={-52 * Math.sin(rad)}
-                          className="bubble-dial-tick"
-                        />
-                      )
-                    })}
-                    {(() => {
-                      const deg = (armedBubble.tail && armedBubble.tail.deg) || 0
-                      const rad = (deg * Math.PI) / 180
-                      const hx = 38 * Math.cos(rad)
-                      const hy = -38 * Math.sin(rad)
-                      return (
-                        <g>
-                          <line x1="0" y1="0" x2={hx} y2={hy} className="bubble-dial-arm" />
-                          <circle cx={hx} cy={hy} r="9" className="bubble-dial-handle" />
-                        </g>
-                      )
-                    })()}
-                  </svg>
-                  <input
-                    type="number" min="0" max="360" step="1"
-                    value={(armedBubble.tail && armedBubble.tail.deg) || 0}
-                    onChange={e => {
-                      const deg = Math.min(360, Math.max(0, Number(e.target.value)))
-                      const kind = (armedBubble.tail && (armedBubble.tail.kind === 'T' || armedBubble.tail.kind === 'C'))
-                        ? armedBubble.tail.kind : 'T'
-                      patchArmed({ tail: { kind, deg } })
-                    }}
-                    onKeyDown={onBubbleFieldKeyDown}
-                  />
-                </span>
-              </div>
-
-              <div
-                className={'bubble-param' + (bubbleEdit.param === 7 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(7)}
-              >
-                <span className="bubble-param-label" title="Text orientation — Horizontal / Vertical (keys 1 / 2 when this param is armed)">Text</span>
-                <button
-                  ref={el => { bubbleParamRefs.current[7] = el }}
-                  type="button"
-                  className={'bubble-type-btn' + ((armedBubble.orient || 'H') === 'H' ? ' bubble-type-btn--on' : '')}
-                  title="Horizontal text (key 1)"
-                  onClick={() => patchArmed({ orient: 'H' })}
-                >Horizontal</button>
-                <button
-                  type="button"
-                  className={'bubble-type-btn' + (armedBubble.orient === 'V' ? ' bubble-type-btn--on' : '')}
-                  title="Vertical text (key 2)"
-                  onClick={() => patchArmed({ orient: 'V' })}
-                >Vertical</button>
-              </div>
-
-              <div
-                className={'bubble-param bubble-param--dialogue' + (bubbleEdit.param === 8 ? ' bubble-param--armed' : '')}
-                onFocusCapture={() => armParam(8)}
-              >
-                <span className="bubble-param-label" title="The bubble's dialogue (Enter commits + disarms)">Dialogue</span>
-                <input
-                  ref={el => { bubbleParamRefs.current[8] = el }}
-                  type="text"
-                  value={armedBubble.text}
-                  placeholder="… (empty = a bare bubble)"
-                  onChange={e => patchArmed({ text: e.target.value })}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      disarmBubble(bubbleEdit.pageId)
-                    }
-                  }}
-                />
-              </div>
-
-              <button
-                type="button"
-                className="bubble-remove-btn"
-                title="Remove this bubble (Esc also commits + disarms)"
-                onClick={() => removeBubble(bubbleEdit.pageId, bubbleEdit.index)}
-              >× Remove</button>
-              {bubbleSave === 'error' ? (
-                <span className="bubble-panel-error" role="alert">{bubbleError || 'Bubble save failed'}</span>
-              ) : null}
-            </div>
-          ) : null}
           {selectedPages.length === 0 ? (
             /* B18 round 3, pt 15 — the FAKE caption page ON THE PREVIEW
                PLANE (same component as the first-tile one): theme red,
@@ -5899,22 +6085,56 @@ export default function ComicEditor({
                               onDragStart=preventDefault keeps a bubble drag
                               from starting the figure's native page-reorder
                               drag. */}
-                          {/* B17 substep 2 (revised) — the overlay renders for
-                              EVERY image page (not only pages with bubbles:
-                              the DROPPER must be able to drop on an empty
-                              page). Draw order per bubble (the owner's 15-pt
-                              revision): BODY (rotated — ellipse, or a cloudy
-                              path for a thought) → TAIL in PAGE SPACE (one
-                              merged outline for speech; 3 tapering circles
-                              for a thought; never rotated with the bubble)
-                              → TEXT (rotated, 90° more when vertical, clipped
-                              on overflow; comic font) → the BIN (small trash
-                              icon, page space, top-right, never rotating). */}
+                          {/* B17 round 11 — the overlay renders for EVERY image page (not only
+                              pages with bubbles: the DROPPER must be able to drop on an empty
+                              page). Draw order per bubble: BODY (rotated — the ellipse, or a
+                              cloudy path for a thought; ABSENT for a type-3 no-bubble) → TAIL in
+                              PAGE SPACE (speech = the merged pointy outline, thought = the 3
+                              tapering circles — the kind follows the TYPE, the stored T/C letter
+                              only carries the angle; never for type 3 or a broken bubble, and
+                              never when the tail field is empty) → TEXT (NEVER clipped: the
+                              closed-form fit guarantees the 10px stroke clearance; inline *bold*
+                              /italic/ _underline_ ~strike~ runs, stackable) → the CAROUSEL
+                              indicator (groups of 2+: `<i/N>` + the two flip hits) → the BIN
+                              (armed only). The carousel (owner issue 9.1): car 1 starts a group,
+                              car > 1 continues it — only the ACTIVE member renders (on top). */}
                           <div className="bubble-overlay" data-page-id={p.id}
                               onDragStart={e => e.preventDefault()}>
                               {(() => {
                                 const dims = pageDims[p.id]
                                 const pageH = dims ? (100 * dims.h) / dims.w : 150
+                                 const bubbles = p.bubbles || []
+                                 // B17 round 11 (owner issue 9.1) — the CAROUSEL groups (page order):
+                                 // car === 1 starts a group, car > 1 continues the open one (a car > 1
+                                 // with no open group stands alone). Only the ACTIVE member of each
+                                 // group renders (on top); the armed bubble on this page is ALWAYS
+                                 // active (you can't edit what you can't see). The active index is
+                                 // transient UI state (carouselState, keyed `${pageId}:${firstIdx}`,
+                                 // default 0, clamped) — never persisted.
+                                 const groups = []
+                                 for (let bi = 0; bi < bubbles.length; bi++) {
+                                   const car = Math.max(1, Math.floor(Number(bubbles[bi].car) || 1))
+                                   if (car === 1 || groups.length === 0) groups.push([bi])
+                                   else groups[groups.length - 1].push(bi)
+                                 }
+                                 const renderIdx = new Set()
+                                 const groupInfo = {}
+                                 for (const g of groups) {
+                                   const first = g[0]
+                                   const armedPos = (bubbleEdit && bubbleEdit.pageId === p.id)
+                                     ? g.indexOf(bubbleEdit.index) : -1
+                                   let pos
+                                   if (armedPos >= 0) {
+                                     pos = armedPos
+                                   } else {
+                                     const st = carouselState[`${p.id}:${first}`]
+                                     pos = (st != null)
+                                       ? Math.min(g.length - 1, Math.max(0, Math.floor(Number(st)) || 0))
+                                       : 0
+                                   }
+                                   g.forEach((mi, k) => { groupInfo[mi] = { first, n: g.length, pos: k } })
+                                   renderIdx.add(g[pos])
+                                 }
                                 return (
                                   <svg
                                     className="bubble-overlay-svg"
@@ -5943,160 +6163,190 @@ export default function ComicEditor({
                                         fill="transparent"
                                       />
                                     ) : null}
-                                    {(p.bubbles || []).map((b, i) => {
-                                      const geo = fitBubble(b, 100, pageH)
-                                      const tail = tailGeom(b, geo)
-                                      const armed = bubbleEdit !== null
-                                        && bubbleEdit.pageId === p.id && bubbleEdit.index === i
-                                      const theta = Number(b.rotation) || 0
-                                      const isThought = b.type === 2
-                                      const clipId = `bclip-${p.id}-${i}`
-                                      // The bin sits at the bubble's top-right in
-                                      // PAGE space (never inside the rotated
-                                      // group — the owner's pt 8).
-                                      const binX = geo.cx + geo.rx * 0.7
-                                      const binY = geo.cy - geo.ry * 0.7
-                                      // Owner pt 9 — the GRABBABLE-STROKE hover:
-                                      // red stroke + the two-headed directional
-                                      // resize cursor (nearest of the 8).
-                                      const hovering = bubbleHover
-                                        && bubbleHover.pageId === p.id
-                                        && bubbleHover.index === i
-                                      return (
-                                        <g
-                                          key={i}
-                                          className={'bubble-shape'
-                                            + (armed ? ' bubble-shape--armed' : '')
-                                            + (hovering ? ' bubble-shape--hover-resize' : '')}
-                                          onPointerDown={e => onBubblePointerDown(e, p.id, i)}
-                                          onPointerMove={e => onBubblePointerMove(e, p.id, i)}
-                                          onPointerUp={onBubblePointerUp}
-                                          onPointerCancel={onBubblePointerUp}
-                                          onPointerLeave={() => onBubbleHoverLeave(p.id, i)}
-                                          onClick={e => onBubbleClick(e, p.id, i)}
-                                          style={hovering ? { cursor: resizeCursor(bubbleHover.dir) } : undefined}
-                                        >
-                                          {/* BODY — the only part that rotates */}
-                                          <g transform={`rotate(${-theta} ${geo.cx} ${geo.cy})`}>
-                                            {isThought ? (
-                                              <path
-                                                d={cloudPath(geo)}
-                                                className="bubble-body bubble-body--thought"
-                                                vectorEffect="non-scaling-stroke"
-                                                style={{ strokeWidth: `${b.stroke}px` }}
-                                              />
-                                            ) : (
-                                              <ellipse
-                                                cx={geo.cx} cy={geo.cy} rx={geo.rx} ry={geo.ry}
-                                                className="bubble-body"
-                                                vectorEffect="non-scaling-stroke"
-                                                style={{ strokeWidth: `${b.stroke}px` }}
-                                              />
-                                            )}
-                                          </g>
-                                          {/* TAIL — PAGE SPACE (absolute angle,
-                                              independent of the rotation).
-                                              Speech: ONE merged white-fill +
-                                              black-stroke outline (the owner's
-                                              pt 1). Thought: 3 tapering
-                                              circles (pt 6). */}
-                                          {tail && tail.t ? (
-                                            isThought ? (
-                                              <g>
-                                                <path
-                                                  d={`M ${tail.t.c1[0]} ${tail.t.c1[1]} L ${tail.t.apex[0]} ${tail.t.apex[1]} L ${tail.t.c2[0]} ${tail.t.c2[1]} Z`}
-                                                  fill="#ffffff" stroke="none"
-                                                />
-                                                <path
-                                                  d={`M ${tail.t.c1[0]} ${tail.t.c1[1]} L ${tail.t.apex[0]} ${tail.t.apex[1]}`}
-                                                  className="bubble-tail-line"
-                                                  vectorEffect="non-scaling-stroke"
-                                                  style={{ strokeWidth: `${b.stroke}px` }}
-                                                />
-                                                <path
-                                                  d={`M ${tail.t.apex[0]} ${tail.t.apex[1]} L ${tail.t.c2[0]} ${tail.t.c2[1]}`}
-                                                  className="bubble-tail-line"
-                                                  vectorEffect="non-scaling-stroke"
-                                                  style={{ strokeWidth: `${b.stroke}px` }}
-                                                />
-                                              </g>
-                                            ) : (
-                                              <path
-                                                d={tail.d}
-                                                className="bubble-tail"
-                                                vectorEffect="non-scaling-stroke"
-                                                style={{ strokeWidth: `${b.stroke}px` }}
-                                              />
-                                            )
-                                          ) : null}
-                                          {tail && tail.circles ? (
-                                            tail.circles.map((c, k) => (
-                                              <circle
-                                                key={k}
-                                                cx={c.cx} cy={c.cy} r={c.r}
-                                                className="bubble-tail-circle"
-                                              />
-                                            ))
-                                          ) : null}
-                                          {/* TEXT — PAGE-RELATIVE (owner pt 7):
-                                              the words stay horizontal (or
-                                              exactly 90° when V) no matter how
-                                              the bubble rotates; the clip
-                                              tracks the ROTATED body interior. */}
-                                          <g
-                                            clipPath={geo.overflow ? `url(#${clipId})` : undefined}
-                                          >
-                                            {geo.overflow ? (
-                                              <clipPath id={clipId}>
-                                                <ellipse cx={geo.cx} cy={geo.cy} rx={geo.rx * 0.94} ry={geo.ry * 0.94}
-                                                          transform={`rotate(${-theta} ${geo.cx} ${geo.cy})`} />
-                                              </clipPath>
-                                            ) : null}
-                                            <g transform={geo.vertical ? `rotate(90 ${geo.cx} ${geo.cy})` : undefined}>
-                                              {geo.lines.map((ln, k) => (
-                                                <text
-                                                  key={k}
-                                                  x={ln.x} y={ln.y}
-                                                  className="bubble-text"
-                                                  textAnchor="middle"
-                                                  dominantBaseline="central"
-                                                  style={{ fontSize: `${geo.font}px` }}
-                                                >{ln.text}</text>
-                                              ))}
-                                            </g>
-                                          </g>
-                                          {/* BIN — the PageBin trash icon
-                                              (scaled down), page space,
-                                              top-right, never rotating, shown
-                                              only while armed. */}
-                                          {armed ? (
-                                            <g
-                                              className="bubble-bin"
-                                              onPointerDown={e => { e.stopPropagation(); e.preventDefault() }}
-                                              onClick={e => { e.stopPropagation(); removeBubble(p.id, i) }}
-                                              title="Remove this bubble"
-                                            >
-                                              <circle cx={binX} cy={binY} r="4" className="bubble-bin-bg" />
-                                              <g
-                                                transform={`translate(${binX - 3.4} ${binY - 3.4}) scale(0.283)`}
-                                                fill="none" stroke="currentColor"
-                                                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-                                              >
-                                                <path d="M3 6h18" vectorEffect="non-scaling-stroke" />
-                                                <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" vectorEffect="non-scaling-stroke" />
-                                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" vectorEffect="non-scaling-stroke" />
-                                                <path d="M10 11v6M14 11v6" vectorEffect="non-scaling-stroke" />
-                                              </g>
-                                            </g>
-                                          ) : null}
-                                        </g>
-                                      )
-                                    })}
-                                    {/* The DROPPER's ghost: a dashed default-
+                                     {bubbles.map((b, i) => {
+                                       const gi = groupInfo[i]
+                                       if (!renderIdx.has(i)) return null   // a non-active carousel member
+                                       const geo = fitBubble(b, 100, pageH, pxPerUnit)
+                                       const armed = bubbleEdit !== null
+                                         && bubbleEdit.pageId === p.id && bubbleEdit.index === i
+                                       const theta = Number(b.rotation) || 0
+                                       const isThought = b.type === 2
+                                       const isBare = b.type === 3
+                                       const isBroken = b.error === true
+                                       // The TAIL follows the BODY TYPE (owner issue 2): speech → the merged
+                                       // pointy outline (T geometry), thought → the 3 tapering circles (C
+                                       // geometry) — the stored T/C letter only carries the ANGLE, so a
+                                       // thought with a T tail self-heals to circles. Type 3 and broken
+                                       // bubbles never have a tail; an EMPTY tail field is a real no-tail
+                                       // state (not a render fallback).
+                                       const tail = (!isBare && !isBroken && b.tail)
+                                         ? tailGeom({ ...b, tail: { kind: isThought ? 'C' : 'T', deg: b.tail.deg } }, geo)
+                                         : null
+                                       // The bin sits at the bubble's top-right in PAGE space (never inside
+                                       // the rotated group).
+                                       const binX = geo.cx + geo.rx * 0.7
+                                       const binY = geo.cy - geo.ry * 0.7
+                                       // Owner pt 9 — the GRABBABLE-STROKE hover: red stroke + the two-headed
+                                       // directional resize cursor (nearest of the 8).
+                                       const hovering = bubbleHover
+                                         && bubbleHover.pageId === p.id
+                                         && bubbleHover.index === i
+                                       const bodyCls = 'bubble-body'
+                                         + (isThought ? ' bubble-body--thought' : '')
+                                         + (isBroken ? ' bubble-body--error' : '')
+                                       const textCls = 'bubble-text'
+                                         + (isBroken ? ' bubble-text--error' : '')
+                                         + (isBare ? ' bubble-text--bare' : '')
+                                       const indY = geo.cy - geo.ry - 2.0
+                                       return (
+                                         <g
+                                           key={i}
+                                           className={'bubble-shape'
+                                             + (armed ? ' bubble-shape--armed' : '')
+                                             + (hovering ? ' bubble-shape--hover-resize' : '')
+                                             + (isBroken ? ' bubble-shape--error' : '')}
+                                           onPointerDown={e => onBubblePointerDown(e, p.id, i)}
+                                           onPointerMove={e => onBubblePointerMove(e, p.id, i)}
+                                           onPointerUp={onBubblePointerUp}
+                                           onPointerCancel={onBubblePointerUp}
+                                           onPointerLeave={() => onBubbleHoverLeave(p.id, i)}
+                                           onClick={e => onBubbleClick(e, p.id, i)}
+                                           style={hovering ? { cursor: resizeCursor(bubbleHover.dir) } : undefined}
+                                         >
+                                           {/* BODY — the only part that rotates; ABSENT for a type-3
+                                               no-bubble (owner issue 11: the dialogue renders bare, no
+                                               body or tail). */}
+                                           {isBare ? null : (
+                                             <g transform={`rotate(${-theta} ${geo.cx} ${geo.cy})`}>
+                                               {isThought ? (
+                                                 <path
+                                                   d={cloudPath(geo)}
+                                                   className={bodyCls}
+                                                   vectorEffect="non-scaling-stroke"
+                                                   style={{ strokeWidth: `${b.stroke}px` }}
+                                                 />
+                                               ) : (
+                                                 <ellipse
+                                                   cx={geo.cx} cy={geo.cy} rx={geo.rx} ry={geo.ry}
+                                                   className={bodyCls}
+                                                   vectorEffect="non-scaling-stroke"
+                                                   style={{ strokeWidth: `${b.stroke}px` }}
+                                                 />
+                                               )}
+                                             </g>
+                                           )}
+                                           {/* TAIL — PAGE SPACE (absolute angle, independent of the
+                                               rotation). Speech: ONE merged white-fill + black-stroke
+                                               outline. Thought: 3 tapering circles. Never for type 3 /
+                                               broken / an empty tail field. */}
+                                           {tail && tail.t ? (
+                                             <path
+                                               d={tail.t.d}
+                                               className="bubble-tail"
+                                               vectorEffect="non-scaling-stroke"
+                                               style={{ strokeWidth: `${b.stroke}px` }}
+                                             />
+                                           ) : null}
+                                           {tail && tail.circles ? (
+                                             tail.circles.map((c, k) => (
+                                               <circle
+                                                 key={k}
+                                                 cx={c.cx} cy={c.cy} r={c.r}
+                                                 className="bubble-tail-circle"
+                                               />
+                                             ))
+                                           ) : null}
+                                           {/* TEXT — NEVER clipped (owner 9.1/9.2): the closed-form fit
+                                               (inscribed rect, rotation-corrected, 10px stroke inset, font
+                                               shrink to the floor, overflow split into the next carousel
+                                               bubble) already guarantees the clearance. Inline runs:
+                                               *bold* /italic/ _underline_ ~strike~ (stackable in any
+                                               order). */}
+                                           <g transform={geo.vertical ? `rotate(90 ${geo.cx} ${geo.cy})` : undefined}>
+                                             {geo.lines.map((ln, k) => (
+                                               <text
+                                                 key={k}
+                                                 x={ln.x} y={ln.y}
+                                                 className={textCls}
+                                                 textAnchor="middle"
+                                                 dominantBaseline="central"
+                                                 style={{ fontSize: `${geo.font}px` }}
+                                               >
+                                                 {ln.runs.map((r, m) => (
+                                                   <tspan
+                                                     key={m}
+                                                     fontWeight={r.b ? 700 : undefined}
+                                                     fontStyle={r.i ? 'italic' : undefined}
+                                                     textDecoration={
+                                                       ((r.u ? 'underline' : '') + (r.s ? ' line-through' : '')) || undefined
+                                                     }
+                                                   >{r.text}</tspan>
+                                                 ))}
+                                               </text>
+                                             ))}
+                                           </g>
+                                           {/* CAROUSEL indicator (groups of 2+, owner issue 9.1): `<i/N>`
+                                               above the bubble + two transparent hit circles — < / > flip
+                                               which member is on top. */}
+                                           {gi.n >= 2 ? (
+                                             <g>
+                                               <circle
+                                                 cx={geo.cx - 4.2} cy={indY} r={2.6}
+                                                 className="bubble-carousel-hit"
+                                                 onClick={e => { e.stopPropagation(); flipCarousel(p.id, gi.first, -1) }}
+                                               />
+                                               <text
+                                                 x={geo.cx - 4.2} y={indY}
+                                                 textAnchor="middle" dominantBaseline="central"
+                                                 className="bubble-carousel-arrow"
+                                               >‹</text>
+                                               <text
+                                                 x={geo.cx} y={indY}
+                                                 textAnchor="middle" dominantBaseline="central"
+                                                 className="bubble-carousel-count"
+                                               >{gi.pos + 1}/{gi.n}</text>
+                                               <circle
+                                                 cx={geo.cx + 4.2} cy={indY} r={2.6}
+                                                 className="bubble-carousel-hit"
+                                                 onClick={e => { e.stopPropagation(); flipCarousel(p.id, gi.first, 1) }}
+                                               />
+                                               <text
+                                                 x={geo.cx + 4.2} y={indY}
+                                                 textAnchor="middle" dominantBaseline="central"
+                                                 className="bubble-carousel-arrow"
+                                               >›</text>
+                                             </g>
+                                           ) : null}
+                                           {/* BIN — the PageBin trash icon (scaled down), page space,
+                                               top-right, never rotating, shown only while armed. */}
+                                           {armed ? (
+                                             <g
+                                               className="bubble-bin"
+                                               onPointerDown={e => { e.stopPropagation(); e.preventDefault() }}
+                                               onClick={e => { e.stopPropagation(); removeBubble(p.id, i) }}
+                                               title="Remove this bubble"
+                                             >
+                                               <circle cx={binX} cy={binY} r="4" className="bubble-bin-bg" />
+                                               <g
+                                                 transform={`translate(${binX - 3.4} ${binY - 3.4}) scale(0.283)`}
+                                                 fill="none" stroke="currentColor"
+                                                 strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+                                               >
+                                                 <path d="M3 6h18" vectorEffect="non-scaling-stroke" />
+                                                 <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" vectorEffect="non-scaling-stroke" />
+                                                 <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" vectorEffect="non-scaling-stroke" />
+                                                 <path d="M10 11v6M14 11v6" vectorEffect="non-scaling-stroke" />
+                                               </g>
+                                             </g>
+                                           ) : null}
+                                         </g>
+                                       )
+                                     })}
+                                    {/* The DROPPER's ghost: a dashed drop-
                                         size bubble at the cursor (the owner's
                                         pt 14b). */}
                                     {dropGhost && dropGhost.pageId === p.id ? (() => {
-                                      const rx = radiusFromSize(DEFAULT_BUBBLE.size)
+                                      const rx = radiusFromSize(DROP_BUBBLE_SIZE)
                                       const ry = Math.max(0.2, rx * (DEFAULT_BUBBLE.h / DEFAULT_BUBBLE.w))
                                       const gx = Math.min(Math.max(dropGhost.ux, 0.5 * rx), 100 - 0.5 * rx)
                                       const gy = Math.min(Math.max(dropGhost.uy, 0.5 * ry), pageH - 0.5 * ry)

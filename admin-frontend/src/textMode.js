@@ -18,22 +18,35 @@
 //                        comic, and is lost when the text refreshes. Use it
 //                        for agent-generated prompts (danbooru / minimax h3)
 //                        that sit alongside the story.
-//   >> <type>; <size>; a SPEECH BUBBLE on this media page (B17 substep 2).
-//   <x>/<y>; <W:H>;    The line sits IMMEDIATELY AFTER the [media N] marker,
-//   <rot>; <tail>;     BEFORE the bottom captions; consecutive `>>` lines
-//   <H/V>; "<text>"    are multiple bubbles, in order. Fields: type
-//                        (1 = speech, 2 = thought); size = the bubble's width
-//                        as % of the MAX width (1–100); x/y = the bubble's
-//                        bottom-left corner, % of the page; W:H = the aspect
-//                        ratio; rot = the whole bubble's rotation, degrees;
-//                        tail = EMPTY (no tail) | T<deg> (points OUT at that
-//                        ABSOLUTE page-space angle) | C<deg> (thought tail,
-//                        same angle); H/V = the text orientation (H
-//                        horizontal, V vertical); text = the dialogue, quoted
-//                        — a `|` inside = a page break (the reader paging is
-//                        B8). A `>>` line ANYWHERE else — or one that doesn't
-//                        fully parse — is PROSE (never a bubble; the
-//                        fault-tolerance rule applies).
+//   >> [N] <type>;    a SPEECH BUBBLE on this media page (B17 substep 2,
+//   <size>; <font>;    revised 2026-09-28): N = the CAROUSEL INDEX (optional;
+//   <x>/<y>; <W:H>;    `>>` = `>>1` = starts a new carousel group; `>>2`,
+//   <rot>; <tail>;    `>>3`, … continue the PREVIOUS bubble's group — the
+//   <H/V>; "<text>"    group's pages flip at the < i/N indicator under the
+//                        bubble). The line sits IMMEDIATELY AFTER the
+//                        [media N] marker, BEFORE the bottom captions;
+//                        consecutive `>>` lines are multiple bubbles, in
+//                        order. Fields: type (1 = speech, 2 = thought,
+//                        3 = no-bubble — text only, no body/tail); size =
+//                        the bubble's width as % of the MAX width (1–200);
+//                        font = the text size as DEFAULT/MIN (1–200 each;
+//                        the min is the shrink-to-fit floor, e.g. `60/30`);
+//                        x/y = the bubble's bottom-left corner, % of the
+//                        page; W:H = the aspect ratio; rot = the whole
+//                        bubble's rotation, degrees; tail = EMPTY (no tail)
+//                        | T<deg> / C<deg> — the LETTER is cosmetic: the
+//                        shape follows the TYPE (speech = the merged pointy
+//                        outline, thought = the tapering circles); the
+//                        angle is ABSOLUTE page space; H/V = the text
+//                        orientation (H horizontal, V vertical); text = the
+//                        dialogue, quoted — inline `*bold*` / `/italic/` /
+//                        `_underline_` / `~strike~` markers (stackable).
+//                        ALL letter params (H/V, T/C) are
+//                        case-INSENSITIVE. A `>>` line ANYWHERE else — or
+//                        one that doesn't fully parse — is a BROKEN bubble:
+//                        it renders greyed with "PARAMETER ERROR. FIX IN
+//                        TEXT MODE." (its raw line round-trips verbatim);
+//                        the page's other bubbles are NOT lost.
 //
 // Everything else the owner types is PROSE: it is preserved in the text pane
 // but is NOT part of the comic model, so applying never creates or deletes
@@ -51,17 +64,25 @@ const isBlank = (s) => s.trim() === ''
 
 // --- B17 substep 2 — the SPEECH-BUBBLE dialect (the `>>` line) --------------
 // The canonical line (bubbleToLine's EXACT output — one space per field):
-//   >> <type>; <size>; <fontsize>; <x>/<y>; <W:H>; <rotation>; <tail>; <H/V>; "<text>"
-//   >> 1; 40; 50; 100/100; 2:1; 15; T270; H; "Hi"
-// type is 1 or 2 ONLY (an other value is prose — unknown content is never a
-// bubble); size (1-100, def 40) and fontsize (1-100, def 50 = the 3.0 standard
-// font) are non-negative; x/y MAY be negative or > 100 (a bubble overhangs a
-// page edge — SYMMETRICALLY, up to half a radius); the other numeric fields
-// accept any non-negative number (lenient — the server clamps them); the tail
-// is T<deg>, C<deg>, or EMPTY (no tail); the tail's angle is an ABSOLUTE
-// page-space angle (0° = right, 90° = up, CCW) — it does NOT rotate with the
-// bubble; H/V = the text orientation (H horizontal — default, V vertical);
-// text is ALWAYS the last field (quoted).
+//   >> [car] <type>; <size>; <font>/<fmin>; <x>/<y>; <W:H>; <rotation>; <tail>; <H/V>; "<text>"
+//   >> 1; 40; 50/30; 100/100; 2:1; 15; T270; H; "Hi"
+//   >>2 1; 40; 50/30; 100/100; 2:1; 15; T270; H; "More"   (carousel page 2)
+// car = the optional CAROUSEL INDEX: `>>` ≡ `>>1` = starts a NEW carousel
+// group; `>>2`, `>>3`, … continue the PREVIOUS bubble's group (the group's
+// pages flip at the < i/N indicator under the bubble). type is 1 (speech),
+// 2 (thought) or 3 (no-bubble — text only) ONLY; size (1-200, def 40) and
+// font (1-200, def 50 = the 3.0 standard font) are non-negative; fmin = the
+// shrink-to-fit floor (1-200, def 30); x/y MAY be negative or > 100 (a
+// bubble overhangs a page edge — SYMMETRICALLY, up to half a radius); the
+// other numeric fields accept any non-negative number (lenient — the server
+// clamps them); the tail is T<deg>, C<deg>, or EMPTY (no tail) — the LETTER
+// is cosmetic (the shape follows the TYPE: speech = merged pointy outline,
+// thought = tapering circles); the tail's angle is an ABSOLUTE page-space
+// angle (0° = right, 90° = up, CCW) — it does NOT rotate with the bubble;
+// H/V = the text orientation (H horizontal — default, V vertical); text is
+// ALWAYS the last field (quoted). ALL letter params (H/V, T/C) are
+// case-INSENSITIVE. The LEGACY 9-field form (no car, bare font, types 1-2)
+// still parses, so old content keeps working (it maps to car 1, fmin 30).
 // (stroke is wire-shape only — the dialect does not carry it; the parse
 // pins it to the server's default of 1, the only value the app can have,
 // so a parsed line is the EXACT wire object — key order and all.)
@@ -69,57 +90,119 @@ const isBlank = (s) => s.trim() === ''
 // HAZARD the claim loops guard against: `>> …` matches CAP_RE too
 // (^>\s?(.*)$ captures "> …"), so a `>>` line would otherwise be swallowed
 // as a caption. BUBBLE_PREFIX_RE is the boundary: both caption-claim loops
-// STOP at a `>>`-prefixed line, and the bubble run (valid lines only) is
-// consumed right after the marker, before the bottom captions.
+// STOP at a `>>`-prefixed line, and the bubble run is consumed right after
+// the marker, before the bottom captions.
+//
+// FAULT TOLERANCE (revised 2026-09-28): a `>>` line that does not FULLY
+// parse is a BROKEN bubble — it renders greyed with BUBBLE_ERROR_TEXT and
+// its raw line round-trips verbatim (the owner fixes it in text mode); the
+// page's other bubbles are NOT lost (the old "one bad line orphans the rest"
+// behavior is gone).
 const NUM = '\\d+(?:\\.\\d+)?'
 // x/y are the bottom-left ANCHOR as page %s and MAY be negative or > 100 (a
 // bubble overhangs a page edge — symmetrically, up to half a radius), so they
 // use a SIGNED number; every other field stays non-negative.
 const SIGNED = `(?:-)?${NUM}`
 const BUBBLE_PREFIX_RE = /^>>/
+// Revised dialect: >> [car] ; type ; size ; font[/fmin] ; x/y ; W:H ; rot ; tail ; H/V ; "text"
+// The car prefix is digits glued to `>>` (`>>2`) or absent (`>>`); it is
+// separated from the TYPE by a space OR a `;` (both `>>2 1; …` — the
+// serializer's own output — and `>>2; 1; …` parse). Group count is 13 and
+// lock-step with lineToBubble below: 1=car 2=type 3=size 4=font 5=fmin
+// 6=x 7=y 8=w 9=h 10=rot 11=tail 12=orient 13=text.
 const BUBBLE_LINE_RE = new RegExp(
-  `^>>\\s*(1|2)\\s*;\\s*(${NUM})\\s*;\\s*(${NUM})\\s*;\\s*(${SIGNED})\\s*/\\s*(${SIGNED})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;`
-  + `\\s*(${NUM})\\s*;\\s*(T${NUM}|C${NUM}|)\\s*;\\s*(H|V)\\s*;\\s*"(.*)"\\s*$`
+  `^>>(\\d+)?(?:\\s+|;)\\s*(1|2|3)\\s*;\\s*(${NUM})\\s*;\\s*(${NUM})(?:\\s*/\\s*(${NUM}))?\\s*;\\s*(${SIGNED})\\s*/\\s*(${SIGNED})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;\\s*(${NUM})\\s*;`
+  + `\\s*(T${NUM}|C${NUM}|)\\s*;\\s*(H|V)\\s*;\\s*"(.*)"\\s*$`,
+  'i'
 )
+// Legacy dialect (pre-2026-09-28): >> type ; size ; font ; x/y ; W:H ; rot ; tail ; H/V ; "text"
+const BUBBLE_LINE_RE_LEGACY = new RegExp(
+  `^>>\\s*(1|2)\\s*;\\s*(${NUM})\\s*;\\s*(${NUM})\\s*;\\s*(${SIGNED})\\s*/\\s*(${SIGNED})\\s*;\\s*(${NUM})\\s*:\\s*(${NUM})\\s*;`
+  + `\\s*(${NUM})\\s*;\\s*(T${NUM}|C${NUM}|)\\s*;\\s*(H|V)\\s*;\\s*"(.*)"\\s*$`,
+  'i'
+)
+// The notice a BROKEN bubble renders with (greyed, in the bubble's place of
+// its normal text).
+export const BUBBLE_ERROR_TEXT = 'PARAMETER ERROR. FIX IN TEXT MODE.'
 
-// lineToBubble(line) → the parsed bubble object, or null when the line does
-// not FULLY match the dialect (null = "not a bubble" — the caller treats the
-// line as prose; it never creates or deletes anything). The key order is the
-// WIRE shape (server.js normBubble, lock-step): type,size,fontsize,x,y,w,h,
-// rotation,stroke,tail,text,orient — so applyDoc's JSON.stringify diff
+// lineToBubble(line) → the parsed bubble object, or null when the line is not
+// a `>>` bubble line at all (null = prose — the caller treats the line as
+// prose; it never creates or deletes anything). A `>>` line that fails BOTH
+// the revised and the legacy parse → a BROKEN bubble: the wire shape with
+// default geometry, the notice text, error:true, and raw = the line VERBATIM
+// (so bubbleToLine round-trips the owner's broken characters untouched).
+// The key order is the WIRE shape (server.js normBubble, lock-step):
+// type,size,fontsize,fmin,x,y,w,h,rotation,stroke,tail,text,orient,car
+// (,error,raw ONLY on broken bubbles) — so applyDoc's JSON.stringify diff
 // compares like with like (the dialect cannot express stroke; the app only
 // ever has the server default of 1, which the parse pins).
 export function lineToBubble(line) {
-  const m = String(line).match(BUBBLE_LINE_RE)
-  if (!m) return null
-  const tail = m[9]
-  return {
-    type: Number(m[1]),
-    size: Number(m[2]),
-    fontsize: Number(m[3]),
-    x: Number(m[4]),
-    y: Number(m[5]),
-    w: Number(m[6]),
-    h: Number(m[7]),
-    rotation: Number(m[8]),
-    stroke: 1,
-    tail: tail ? { kind: tail[0], deg: Number(tail.slice(1)) } : null,
-    text: m[11],
-    orient: m[10],
+  const s = String(line)
+  const m = s.match(BUBBLE_LINE_RE)
+  if (m) {
+    const tail = m[11]
+    return {
+      type: Number(m[2]),
+      size: Number(m[3]),
+      fontsize: Number(m[4]),
+      fmin: (m[5] != null && m[5] !== '') ? Number(m[5]) : 30,
+      x: Number(m[6]),
+      y: Number(m[7]),
+      w: Number(m[8]),
+      h: Number(m[9]),
+      rotation: Number(m[10]),
+      stroke: 1,
+      tail: tail ? { kind: tail[0].toUpperCase(), deg: Number(tail.slice(1)) } : null,
+      text: m[13],
+      orient: m[12].toUpperCase(),
+      car: Math.max(1, Number(m[1] || 1)),
+    }
   }
+  const l = s.match(BUBBLE_LINE_RE_LEGACY)
+  if (l) {
+    const tail = l[9]
+    return {
+      type: Number(l[1]),
+      size: Number(l[2]),
+      fontsize: Number(l[3]),
+      fmin: 30,
+      x: Number(l[4]),
+      y: Number(l[5]),
+      w: Number(l[6]),
+      h: Number(l[7]),
+      rotation: Number(l[8]),
+      stroke: 1,
+      tail: tail ? { kind: tail[0].toUpperCase(), deg: Number(tail.slice(1)) } : null,
+      text: l[11],
+      orient: l[10].toUpperCase(),
+      car: 1,
+    }
+  }
+  if (BUBBLE_PREFIX_RE.test(s)) {
+    return {
+      type: 1, size: 40, fontsize: 50, fmin: 30, x: 50, y: 50, w: 2, h: 1,
+      rotation: 0, stroke: 1, tail: null,
+      text: BUBBLE_ERROR_TEXT, orient: 'H', car: 1,
+      error: true, raw: s,
+    }
+  }
+  return null
 }
 
 // bubbleToLine(bubble) → the canonical `>>` line (the tail field is EMPTY
-// for a no-tail bubble: `…; 15; ; H; "Hi"`).
+// for a no-tail bubble: `…; 15; ; H; "Hi"`). The font is ALWAYS emitted
+// `def/min`; the car index is omitted when it is 1 (`>>` ≡ `>>1`). A broken
+// bubble (raw present) round-trips its raw line VERBATIM — never "repaired".
 export function bubbleToLine(bubble) {
-  const tail = bubble.tail ? `${bubble.tail.kind}${bubble.tail.deg}` : ''
+  if (bubble && bubble.raw != null) return bubble.raw
+  const num = (v, d) => (v != null && Number.isFinite(Number(v))) ? Number(v) : d
+  const tail = (bubble.tail && (bubble.tail.kind === 'T' || bubble.tail.kind === 'C'))
+    ? `${bubble.tail.kind}${num(bubble.tail.deg, 0)}` : ''
   const orient = (bubble.orient === 'V') ? 'V' : 'H'
-  const size = (bubble.size != null && Number.isFinite(Number(bubble.size)))
-    ? Number(bubble.size) : 40
-  const fontsize = (bubble.fontsize != null && Number.isFinite(Number(bubble.fontsize)))
-    ? Number(bubble.fontsize) : 50
-  return `>> ${bubble.type}; ${size}; ${fontsize}; ${bubble.x}/${bubble.y}; `
-    + `${bubble.w}:${bubble.h}; ${bubble.rotation}; ${tail}; ${orient}; "${bubble.text}"`
+  const car = num(bubble.car, 1)
+  return `>>${car > 1 ? car : ''} ${num(bubble.type, 1)}; ${num(bubble.size, 40)}; `
+    + `${num(bubble.fontsize, 50)}/${num(bubble.fmin, 30)}; ${num(bubble.x, 50)}/${num(bubble.y, 50)}; `
+    + `${num(bubble.w, 2)}:${num(bubble.h, 1)}; ${num(bubble.rotation, 0)}; ${tail}; ${orient}; "${bubble.text ?? ''}"`
 }
 
 // --- B18 round 6 — COMMENT-OUT PUNCTUATION ----------------------------------
@@ -245,8 +328,9 @@ export function comicToMarkdown(pages) {
 // Fault-tolerant: unrecognized lines are ignored (never create / delete). A
 // `>` line is a caption only when adjacent (no blank line) to a marker; a
 // fence must be well-formed (exactly three dashes) to delimit a caption page;
-// a `>>` line is a bubble only when adjacent (consecutive) after a marker and
-// fully parseable — otherwise it is prose (the B17 placement rule).
+// a `>>` line adjacent (consecutive) after a marker is a bubble — a BROKEN
+// one (a parse failure) becomes the error bubble, never prose; a `>>` line
+// anywhere else is prose (the B17 placement rule, owner 2026-09-28).
 export function markdownToBlocks(md) {
   // B18 round 6 — strip comments (%% ... %%) BEFORE parsing: they are visible
   // in the text pane but never rendered in the preview or applied to the comic.
@@ -294,9 +378,10 @@ export function markdownToBlocks(md) {
     }
     // B17 — the bubble run: consecutive `>>` lines IMMEDIATELY after the
     // marker (before any bottom caption) are this page's bubbles, in order.
-    // A `>>` line that doesn't fully parse is PROSE — it ends the run, and
-    // (via BUBBLE_PREFIX_RE in the claim below) the caption claim stops at it
-    // too, so it is never misread as a caption.
+    // Revised 2026-09-28: a `>>` line that doesn't fully parse is a BROKEN
+    // bubble (lineToBubble returns the greyed error bubble, never null) — it
+    // JOINS the run, so one bad line no longer orphans the page's other
+    // bubbles. Non-`>>` lines end the run as before.
     const bubbles = []
     let l = i + 1
     while (l < n) {
@@ -332,12 +417,13 @@ export function toPlainText(md) {
     .split('\n')
     .map((line) => {
       // B17 — a valid `>>` bubble line copies as its actual words (the quoted
-      // dialogue); an INVALID `>>` line is prose AS-IS (returned before CAP_RE,
+      // dialogue); a BROKEN `>>` line copies its RAW characters as-is (not the
+      // error notice); a non-`>>` line is prose AS-IS (returned before CAP_RE,
       // which would otherwise swallow `>> …` and copy it as "> …").
       if (BUBBLE_PREFIX_RE.test(line)) {
         const bub = lineToBubble(line)
-        if (bub) return bub.text
-        return line // prose — the owner's exact characters
+        if (bub && !bub.error) return bub.text
+        return line // broken or prose — the owner's exact characters
       }
       const cap = line.match(CAP_RE)
       if (cap) return cap[1]
