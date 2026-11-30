@@ -21,6 +21,6 @@
     "ejs": "^6.0.1",
     "express": "^4.21.0",
     "express-session": "^1.19.0",
-    "multer": "^2.4.0"
+    "multer": "^2.5.0"
   }
 }
