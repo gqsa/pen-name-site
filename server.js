@@ -1190,7 +1190,9 @@ if (!existsSync(path.join(ADMIN_DIST, 'index.html'))) {
     const r = spawnSync(process.execPath, [viteBin, 'build'], {
       cwd: path.join(__dirname, 'admin-frontend'),
       stdio: 'inherit',
-      timeout: 120000,
+      timeout: 30000, // 30s cap — if the host has no build step and dist/ is
+                      // missing, fail fast and fall through to the EJS admin
+                      // page instead of hanging the boot (Hostinger 503, 2026-11-30).
     });
     if (r.status === 0) {
       console.log('[B2.2] admin-frontend/dist built at boot');
