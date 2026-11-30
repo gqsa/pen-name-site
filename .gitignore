@@ -16,6 +16,10 @@ npm-cache/
 # Environment variables (keep secrets out of git)
 .env
 
+# Local dev helper + pnpm lockfile (the app uses npm / package-lock.json)
+start_server.bat
+pnpm-lock.yaml
+
 # Progress files — workspace-only, NOT part of the site (user's call, 2026-09-23; RULE
 # 2026-09-24: ALL of these stay out of git — progress.md itself, every step-breakdown
 # handoff trail (b2-4.md, b2-5.md, …), and any NEW ones created in future).

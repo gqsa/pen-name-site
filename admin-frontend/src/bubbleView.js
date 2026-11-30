@@ -430,12 +430,14 @@ export function tailGeom(bubble, geo) {
   const thetaB = Number(b.rotation) || 0
   const thetaT = Number(b.tail.deg) || 0
   const m = Math.min(geo.rx, geo.ry)
-  const s = rimDistance(geo.rx, geo.ry, thetaB, thetaT)
   const a = thetaT * DEG
   const pt = (d) => [geo.cx + d * Math.cos(a), geo.cy - d * Math.sin(a)]
   const r2 = (p) => `${Math.round(p[0] * 100) / 100} ${Math.round(p[1] * 100) / 100}`
 
   if (b.tail.kind === 'T') {
+    // Speech (ellipse body): the tail grows from the ELLIPSE rim — that IS
+    // the visible stroke.
+    const s = rimDistance(geo.rx, geo.ry, thetaB, thetaT)
     const baseHalf = 0.18 * m
     const tailLen = 0.45 * m
     // δ = the half-angle (DEGREES, like the other angles) whose rim chord
@@ -452,14 +454,22 @@ export function tailGeom(bubble, geo) {
     return { t: { c1, c2, apex, d }, circles: [] }
   }
 
-  // kind C — the thought tail: 3 tapering circles from the rim outward
-  // (the owner's "smaller circles of tapering size" — never pointy).
-  const r1 = 0.26 * m
-  const r2r = 0.17 * m
-  const r3r = 0.10 * m
-  const d1 = s + 0.55 * r1
-  const d2 = d1 + 0.75 * r1 + 0.55 * r2r
-  const d3 = d2 + 0.75 * r2r + 0.55 * r3r
+  // kind C — the thought tail: 3 DISTINCT tapering circles from the rim
+  // outward (the owner's 2026-10-09 reference: a classic thought bubble —
+  // separate dots, each with a fully visible outline, tapering large→small;
+  // NOT a fused blob — every dot clears the rim and its predecessor by a
+  // visible gap).
+  const r1 = 0.27 * m
+  const r2r = 0.16 * m
+  const r3r = 0.095 * m
+  // Thought: the dots start OUTSIDE the VISIBLE cloud — the CLOUD rim in
+  // the tail direction. The inscribed ellipse rim (the old start) sits
+  // well inside the puffs, so the first dot overlapped the cloud (the
+  // owner's round-10 list). Dot radii/gaps are unchanged.
+  const s = cloudRim(geo, thetaB, thetaT)
+  const d1 = s + 0.30 * r1 + r1
+  const d2 = d1 + r1 + 0.45 * r2r + r2r
+  const d3 = d2 + r2r + 0.55 * r3r + r3r
   const circles = [
     { cx: geo.cx + d1 * Math.cos(a), cy: geo.cy - d1 * Math.sin(a), r: r1 },
     { cx: geo.cx + d2 * Math.cos(a), cy: geo.cy - d2 * Math.sin(a), r: r2r },
@@ -468,37 +478,172 @@ export function tailGeom(bubble, geo) {
   return { t: null, circles }
 }
 
-// The THOUGHT body — a cloud: N quadratic bumps around the (unrotated)
-// ellipse. Each bump's control point is pushed out by a per-bump scale that
-// VARIES strongly in [0.95, 1.38] (a sin-hash of the bump index + the
-// bubble's optional `seed`) AND its mid-angle is JITTERED by a second hash,
-// so the bumps are neither uniform nor evenly spaced — the owner's 2026-09-28
-// pt 3: the BOTTOM of the cloud used to read as a plain ellipse; the inward
-// dips (scale < 1) + the angular jitter break the smooth arc everywhere, not
-// just at the top. A pure function (NO Math.random) — identical input gives
-// identical output (test-locked). Rendered INSIDE the bubble's rotate(−θ)
-// group, like the ellipse.
-export function cloudPath(geo, bumps = 12, seed = 0) {
-  const N = Math.max(3, Math.floor(bumps))
-  const P = (a) => [geo.cx + geo.rx * Math.cos(a), geo.cy - geo.ry * Math.sin(a)]
+// The THOUGHT body — a puffy cloud. The owner's 2026-10-09 reference:
+// "a bunch of semi-circles of varying radii (5 in that example, 1 large,
+// 3 medium, 1 small), arranged with their round sides facing OUTWARD at
+// VARYING distances from the centre"; the perimeter must be the CIRCLES'
+// circumferences, not the fitted ellipse.
+//
+// The derived constructions of rounds 6-8 (quadratic lobes, the
+// ellipse+puff envelope, the seeded circle-union) were all rejected —
+// "it's pure luck whether you make an acceptable arrangement or not".
+// So the owner TUNED THE SHAPE HIMSELF in an interactive playground
+// (scratch/cloud-tuner.html, the exact math of this file) and handed back
+// the numbers. The shape is now a LOCKED DATA CONSTANT — no seed, no hash,
+// no per-call randomness: what he approved is what ships.
+//
+//   Puffs in unit space (the 20x10 ellipse, y-up), from the owner's
+//   2026-10-09 export: [x, y, r] at the listed angles.
+//     [ 17.656,   6.601,  12.10 ]  th =  20.5 deg
+//     [ -1.521,   1.299,  18.95 ]  th = 139.5 deg
+//     [ -12.565, -4.204,  12.85 ]  th = 198.5 deg
+//     [  3.622,  -5.577,  16.40 ]  th = 303.0 deg
+//     [ 18.908,  -3.334,   9.35 ]  th = 350.0 deg
+//
+//   ROUND 11 (the HUG rule, owner 2026-10-10, FINAL): the tuned cloud above
+//   is a LOCKED design — the only transform allowed is a RIGID SIMILARITY
+//   (uniform scale s + a translation, every distance * s; the shape stays
+//   EXACTLY what he tuned, notches and bulges included) chosen so its left
+//   and right extremes sit exactly on the 20x10 base rim (x = +-20 — his
+//   point checks) and its top/bottom extreme midpoint sits on the base
+//   center, so the text (centered on the base center) is centered on the
+//   visible stroke in BOTH axes. The text box (inscribed in the 18x8 offset
+//   ellipse, centered on the base center) stays locked inside: verified
+//   grid-wise, min clearance >= 10px at ppu 5. Because geo = the base
+//   ellipse in BOTH the speech and thought render, a size-N thought is
+//   width-parity with a size-N speech by construction.
+//
+//   Outline = the outer envelope of the CIRCLE UNION only, sampled as 240
+//   rays from the center (far ray-hit t = b + sqrt(b^2-|o|^2+r^2)).
+//
+//   For a non-2:1 bubble (ry != rx/2) the unit-space curve is affinely
+//   mapped to (rx, ry); the affine map preserves "outside the ellipse", so
+//   the clearance holds at any aspect. Rendered INSIDE the bubble's
+//   rotate(-th) group, like the ellipse.
+// The owner-tuned puffs (unit space, 20x10 ellipse, y-up) — LOCKED DATA,
+// not derived. See the comment above for the source (his 2026-10-09
+// playground export).
+export const CLOUD_PUFFS = [
+  { x: 17.656, y: 6.601, r: 12.10 },
+  { x: -1.521, y: 1.299, r: 18.95 },
+  { x: -12.565, y: -4.204, r: 12.85 },
+  { x: 3.622, y: -5.577, r: 16.40 },
+  { x: 18.908, y: -3.334, r: 9.35 },
+]
+
+// The unit-space pipeline, run ONCE at module load (CLOUD_PUFFS is a LOCKED
+// data constant, so the result is deterministic): a single RIGID SIMILARITY
+// (uniform scale s + translation — every distance * s), so the shape stays
+// EXACTLY the owner-tuned design. No per-puff resizing of any kind: the
+// first round-11 attempt added a per-ray safety pass that re-sized
+// individual puffs to plug rim dips, and the owner REJECTED it — it changed
+// the relative puff sizes, i.e. the design itself.
+//   s  = 40 / (R - L)           — the left/right POINT CHECKS (his) land
+//                                exactly on the base rim (x = +-20);
+//   tx = 20 - s*R,
+//   ty = -s*(T+B)/2            — the silhouette's extreme midpoints
+//                                (left/right AND top/bottom) sit exactly on
+//                                the base center, so the text (centered on
+//                                the base center) is centered on the visible
+//                                stroke in BOTH axes.
+// The design is horizontally asymmetric (R = 29.756 vs L = -25.415), so a
+// scale about any single point cannot hug BOTH sides — the translation is
+// what lands both point checks on the rim while the shape stays constant.
+//   bests[k] = the farthest circle-union hit along ray k;
+//   s, tx, ty = the rigid similarity — test/debug pins.
+export const CLOUD_UNIT = (() => {
+  let R = -Infinity, L = Infinity, T = -Infinity, B = Infinity
+  for (const c of CLOUD_PUFFS) {
+    R = Math.max(R, c.x + c.r); L = Math.min(L, c.x - c.r)
+    T = Math.max(T, c.y + c.r); B = Math.min(B, c.y - c.r)
+  }
+  const s = 40 / (R - L)
+  const tx = 20 - s * R
+  const ty = -(s * (T + B)) / 2
+  const puffs = CLOUD_PUFFS.map(c => ({ x: s * c.x + tx, y: s * c.y + ty, r: s * c.r }))
+  const M = 240
+  const bests = new Array(M)
+  for (let k = 0; k < M; k++) {
+    const a = (k / M) * 2 * Math.PI
+    const dx = Math.cos(a), dy = -Math.sin(a) // screen frame (y-down)
+    let best = 0
+    for (const c of puffs) {
+      const ox = c.x, oy = -c.y
+      const b = ox * dx + oy * dy
+      const disc = b * b - (ox * ox + oy * oy) + c.r * c.r
+      if (disc > 0) {
+        const t = b + Math.sqrt(disc)
+        if (t > best) best = t
+      }
+    }
+    bests[k] = best
+  }
+  return { puffs, bests, s, tx, ty }
+})()
+
+// THE HUG RULE (owner, round 11, FINAL): the bubble's (rx, ry) ellipse IS
+// the base ellipse the rendered cloud hugs — the unit cloud is a RIGID
+// SIMILARITY (uniform scale + translation) of the owner-tuned design, so
+// its left/right extremes sit exactly on the base rim and the silhouette
+// is centered on the base center in BOTH axes. The design itself is
+// untouched (every distance * s — his notches and bulges, constant).
+// Consequences:
+//  - a size-N thought bubble is WIDTH-PARITY with a size-N speech bubble
+//    by construction (both render from the same (rx, ry); the thought's
+//    cloud spans exactly 2*rx, the speech's ellipse exactly 2*rx);
+//  - the text box (inscribed in the 18x8 offset ellipse, centered on the
+//    base center) keeps its >= 10px clearance to the VISIBLE stroke
+//    (the box is verified locked inside the puff union; affine maps
+//    preserve it at any aspect);
+//  - the rendered cloud is the unit outline scaled 1:1 onto (rx, ry) — no
+//    m-factor — so the round-10 "cloud far bigger than the speech" gap is
+//    gone and the stroke is centered on the text in both axes.
+// The shape itself (CLOUD_PUFFS) is the owner-tuned lock — ONLY the rigid
+// similarity (s, tx, ty) moves it.
+export function cloudPath(geo) {
+  const { bests } = CLOUD_UNIT
+  const kx = geo.rx / 20
+  const ky = geo.ry / 10
+  const M = bests.length
   const f = (v) => Math.round(v * 100) / 100
-  const h = (n) => 0.5 + 0.5 * Math.sin(n * 12.9898 + seed * 78.233)
-  const parts = [`M ${f(P(0)[0])} ${f(P(0)[1])}`]
-  for (let i = 0; i < N; i++) {
-    const a0 = (i / N) * 2 * Math.PI
-    const a1 = ((i + 1) / N) * 2 * Math.PI
-    // Per-bump scale in [0.95, 1.38] (inward dips + outward bulges) and a
-    // per-bump angle jitter (±35% of one slot) — two independent hashes.
-    const scale = 0.95 + h(i + 1) * 0.43
-    const jitter = (h(i + 101) - 0.5) * (2 * Math.PI / N) * 0.35
-    const am = (a0 + a1) / 2 + jitter
-    const mx = geo.cx + scale * geo.rx * Math.cos(am)
-    const my = geo.cy - scale * geo.ry * Math.sin(am)
-    const p1 = P(a1)
-    parts.push(`Q ${f(mx)} ${f(my)} ${f(p1[0])} ${f(p1[1])}`)
+  const parts = []
+  for (let k = 0; k < M; k++) {
+    const a = (k / M) * 2 * Math.PI
+    const dx = Math.cos(a), dy = -Math.sin(a) // screen frame (y-down)
+    parts.push(`${k === 0 ? 'M' : 'L'} ${f(geo.cx + kx * bests[k] * dx)} ${f(geo.cy + ky * bests[k] * dy)}`)
   }
   parts.push('Z')
   return parts.join(' ')
+}
+
+// The rendered CLOUD's radial extent, from the bubble center, in the
+// ABSOLUTE page direction phi (math CCW-up) for a bubble rotated thetaB —
+// i.e. where the VISIBLE stroke is in that direction (the inscribed
+// ellipse rim sits INSIDE it). The cloud is drawn inside the bubble's
+// rotate(-thetaB) group, which turns a local point at math angle a into
+// page direction a + thetaB — so the local angle for a page direction phi
+// is a = phi - thetaB (the same substitution rimDistance makes for the
+// ellipse). Analytic in the post-contract puffs (smooth; the drawn 240-
+// sample polygon agrees within the 1.5-degree chord tolerance).
+// Used where chrome must clear the VISIBLE cloud (the owner's round-10
+// list): the thought tail's circles start outside it, and the armed bin +
+// carousel indicator sit on / above it.
+export function cloudRim(geo, thetaB, phi) {
+  const { puffs } = CLOUD_UNIT
+  const a = (phi - thetaB) * DEG
+  const dx = Math.cos(a), dy = Math.sin(a) // math frame (y-up)
+  let best = 0
+  for (const c of puffs) {
+    const b = c.x * dx + c.y * dy
+    const disc = b * b - (c.x * c.x + c.y * c.y) + c.r * c.r
+    if (disc > 0) {
+      const t = b + Math.sqrt(disc)
+      if (t > best) best = t
+    }
+  }
+  const kx = geo.rx / 20
+  const ky = geo.ry / 10
+  return best * Math.sqrt(kx * kx * dx * dx + ky * ky * dy * dy)
 }
 
 // ---------------------------------------------------------------------------

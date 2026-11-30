@@ -842,10 +842,11 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
 .bubble-shape--hover-resize .bubble-tail-circle { stroke: #e11d1d; }
 
 /* The armed panel (B17 round 11, the owner's issue 1) — a REGULAR in-flow
-   card at the TOP of the left pane: above the tiles, left of the preview. It
-   REPLACES the comic pickers while a bubble is armed and is GONE the moment
-   none is — no hover popup, no absolute overlay (the old popup covered the
-   preview and ate the dropper's clicks). One card, one row per param. */
+   card at the TOP of the left pane: above the tiles, left of the preview.
+   In BUBBLE MODE (the editor-heading toggle, next to Text Mode) it
+   REPLACES the comic pickers — the slot is pinned to the pickers' MEASURED
+   height, so the tiles never shift (round 3, owner issue 1). It STAYS until
+   the toggle is turned off (no auto-disappear). One card, one row per param. */
 .bubble-panel {
   display: flex; flex-direction: column; gap: 6px;
   margin-bottom: 14px; padding: 12px 14px;
@@ -897,6 +898,14 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
 }
 .bubble-remove-btn:hover { background: var(--accent); color: #fff; }
 .bubble-panel-error { width: 100%; color: #ff9b9b; font-size: 11px; }
+/* B17 round 3 (owner issue 1) — the left slot: the bubble panel and the
+   comic pickers are two faces of ONE slot. While bubble mode is on the slot
+   is pinned to the pickers' measured height (inline style from the
+   ResizeObserver) and the panel FILLS it exactly (scrolling if taller) —
+   the tiles below never shift when the mode toggles. */
+.left-slot .bubble-panel { height: 100%; overflow-y: auto; margin-bottom: 0; }
+.bubble-panel-empty { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+.bubble-panel-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
 /* The shared tail DIAL (math angles: 0° right, 90° up): face + inner ring +
    the cardinal ticks + the arm/handle the owner drags. */

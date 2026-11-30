@@ -12,7 +12,7 @@ import { comicToMarkdown, markdownToBlocks, buildTargetDoc, toPlainText, BUBBLE_
 // b17.md's substep 2 DESIGN block (the source of truth for this step).
 import {
   DEFAULT_BUBBLE, clampBubble, fitBubble, tailGeom, cloudPath,
-  pointInStrokeBand, radiusFromSize,
+  pointInStrokeBand, radiusFromSize, cloudRim,
 } from './bubbleView.js'
 
 // B17 owner pt 9 — the two-headed DIRECTIONAL resize cursor (Windows style):
@@ -686,16 +686,44 @@ export default function ComicEditor({
   // Bound at render to the latest patchArmed (the house pattern — the dial
   // drag's window listeners must not go stale across re-renders).
   const patchArmedRef = useRef(null)
-  // B17 substep 2 (revised) — the BUBBLE DROPPER (owner's pt 14b): the
-  // "Bubble" button toggles DROP mode — a ghost follows the cursor over ANY
-  // media page, a click DROPS a default bubble (size 40) at the pointer
-  // (multiple drops allowed), Esc / the button's re-click / a click away
-  // exits. Clicking an EXISTING bubble in the preview arms it in TYPING
-  // mode (param 7) instead.
+  // B17 round 4 (owner issue 1, corrected) — TWO SEPARATE bubble tools
+  // (the owner rejected the round-3 merge — "why are the bubble mode and
+  // bubble buttons now combined??"):
+  //   BUBBLE MODE (this state) — the editor-heading toggle next to Text
+  //   Mode. Controls ONLY the bubble editing MENU: the panel stays at the
+  //   top of the left pane (replacing the pickers at EXACTLY their size, so
+  //   the tiles never shift) for EDITING EXISTING bubbles. There is NO
+  //   auto-exit: no Esc / click-away / Enter hides it — the heading toggle
+  //   is the only thing that turns it off (it commits the armed session
+  //   first). Arming ANY bubble auto-turns it on.
+  //   BUBBLE DROP MODE (bubbleDropMode, below) — the "Bubble" button in the
+  //   preview toolbar (top-left). A PLACEMENT tool: a ghost follows the
+  //   cursor over any media page; a click DROPS a default bubble (size 60)
+  //   at the pointer and the mode STAYS on (multiple drops); Esc or a
+  //   re-click deactivates it. It never controls the menu.
+  const [bubbleMode, setBubbleMode] = useState(false)
   const [bubbleDropMode, setBubbleDropMode] = useState(false)
   const [dropGhost, setDropGhost] = useState(null)   // { pageId, ux, uy }
-  const bubbleDropRef = useRef(false)
-  useEffect(() => { bubbleDropRef.current = bubbleDropMode }, [bubbleDropMode])
+  // The picker block's live height (ResizeObserver) — while bubble mode is on
+  // the slot wrapper pins the panel to EXACTLY this height, so toggling the
+  // mode never shifts the tiles (issue 1: "the same size as the area it
+  // replaces").
+  const pickerSlotRef = useRef(null)
+  const [pickerSlotH, setPickerSlotH] = useState(null)
+  useEffect(() => {
+    const el = pickerSlotRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver((entries) => {
+      for (const en of entries) {
+        const h = en.borderBoxSize && en.borderBoxSize[0]
+          ? en.borderBoxSize[0].blockSize
+          : (en.target ? en.target.getBoundingClientRect().height : null)
+        if (h != null) setPickerSlotH(h)
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [bubbleMode])
   // B17 substep 2 (revised, owner pt 2) — the armed panel is visible ONLY
   // while a bubble is armed (a drop ARMS the bubble). The old hover/grace
   // popup logic is GONE: the owner's revision rejected a hover popup that
@@ -2939,7 +2967,7 @@ export default function ComicEditor({
   }, [])
 
   // Commit a page's bubbles NOW (flush the debounce, save the CURRENT state)
-  // — the disarm path (Esc / Tab past dialogue / click-away / comic switch).
+  // — the disarm paths (Esc / Enter / comic switch) + the mode toggle.
   const commitBubbles = useCallback((pageId) => {
     flushBubbleTimer(pageId)
     const page = findPage(pageId)
@@ -2954,6 +2982,7 @@ export default function ComicEditor({
 
   const armBubble = useCallback((pageId, index, param = 0) => {
     setBubbleEdit({ pageId, index, param })
+    setBubbleMode(true)   // round 3: arming AUTO-turns bubble mode on (the panel stays)
   }, [])
 
   // Arm a param by FOCUSING into it (a click anywhere in a group's fields).
@@ -2965,14 +2994,16 @@ export default function ComicEditor({
     setBubbleEdit(b => (b && b.param !== n ? { ...b, param: n } : b))
   }, [])
 
-  // A panel field's Enter (except the W number's — it arms H): commit + disarm.
+  // A panel field's Enter (except the W number's — it arms H): commit (flush
+  // the debounce) but STAY armed — round 3: the panel persists until the
+  // editor-heading toggle is turned off (no auto-disarm on Enter).
   const onBubbleFieldKeyDown = useCallback((e) => {
     if (e.key !== 'Enter') return
     e.preventDefault()
     e.stopPropagation()
     const ed = bubbleEditRef.current
-    if (ed) disarmBubble(ed.pageId)
-  }, [disarmBubble])
+    if (ed) commitBubbles(ed.pageId)
+  }, [commitBubbles])
 
   // Render-time derived (the toolbar button + the armed panel read these):
   const activePage = pages.find(p => p.id === activePageId) || null
@@ -3159,9 +3190,9 @@ export default function ComicEditor({
   // anchor (bottom-left) re-derives, half-radius clamped exactly like
   // fitBubble does. A drop ARMS the new bubble (param 8, dialogue) so the
   // user can type immediately (owner pt 2/3 — "drop and type"); any
-  // previously-armed bubble is committed first (its edits are saved). Drop
-  // mode STAYS on (click repeatedly to add bubbles anywhere until
-  // Esc / click off / re-click — owner issue 4.1).
+  // previously-armed bubble is committed first (its edits are saved). Bubble
+  // DROPPER STAYS on (click repeatedly to add bubbles anywhere — Esc or
+  // the toolbar button is the exit).
   const DROP_BUBBLE_SIZE = 60
   const dropBubbleAt = useCallback((pageId, ux, uy) => {
     // Commit any armed bubble first (its edits are saved before we move on).
@@ -3191,31 +3222,51 @@ export default function ComicEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findPage, pageHFor, saveBubbles, guardPreviewEdit, setPages, disarmBubble, armBubble, bubbleEditRef])
 
-  // Exit drop mode (Esc / the button's re-click / a click away). A drop ARMS
-  // the bubble (dropBubbleAt), so on exit we commit any armed bubble (its
-  // edits are saved) before clearing the ghost.
+  // The editor-heading toggle (round 4, issue 1 corrected): BUBBLE MODE
+  // on/off — the same pill as Text Mode, right next to it. Controls ONLY the
+  // editing MENU (the panel) — the preview canvas is the separate "Bubble"
+  // dropper (bubbleDropMode). OFF → commit any armed bubble (its edits are
+  // saved) + clear the ghost. ON → the panel appears. The toggle is the ONLY
+  // exit: there is no auto-disappear (no Esc / click-away / Enter path hides
+  // the panel).
+  const toggleBubbleMode = useCallback(() => {
+    if (bubbleMode) {
+      const ed = bubbleEditRef.current
+      if (ed) disarmBubble(ed.pageId)
+      setDropGhost(null)
+      setBubbleMode(false)
+    } else {
+      setBubbleMode(true)
+    }
+  }, [bubbleMode, disarmBubble])
+
+  // --- the DROPPER (round 4, issue 1 corrected; the preview-toolbar
+  // "Bubble" button, pt 14b) — a SEPARATE tool from the bubble-mode menu:
+  // while on, a ghost follows the cursor over ANY media page; a click on a
+  // page DROPS a default bubble at the pointer and the mode STAYS on
+  // (multiple drops — the owner's working multi-drop, kept); a click on an
+  // EXISTING bubble / the page bin / a '+' passes through to its own handler
+  // (the capture listener runs FIRST, so the exclusion is what lets them
+  // work — the bubble click ARMS it in the menu); Esc deactivates the
+  // dropper (the owner's ask) or a re-click of the button does. It never
+  // hides the menu.
   const exitDropMode = useCallback(() => {
     const armed = bubbleEditRef.current
-    if (armed) disarmBubble(armed.pageId)
+    if (armed) disarmBubble(armed.pageId)   // commit any armed session first
     setBubbleDropMode(false)
     setDropGhost(null)
   }, [disarmBubble, bubbleEditRef])
 
   // The toolbar button (pt 14b): ALWAYS "Bubble", ALWAYS visible — it
-  // toggles drop mode. (The old add-at-centre + "Click a bubble" relabel +
-  // hide-while-armed were the layout-jump / confusion the owner rejected.)
+  // toggles drop mode; turning it on commits any armed session first (you
+  // are switching from editing to placing).
   const toggleDropMode = useCallback(() => {
     if (bubbleDropMode) { exitDropMode(); return }
-    if (bubbleEdit) disarmBubble(bubbleEdit.pageId)  // commit any armed session first
+    if (bubbleEdit) disarmBubble(bubbleEdit.pageId)
     setBubbleDropMode(true)
     setDropGhost(null)
   }, [bubbleDropMode, bubbleEdit, disarmBubble, exitDropMode])
 
-  // --- the DROPPER mode (owner's pt 14b) -------------------------------------
-  // While on: a ghost follows the cursor over ANY media page; a click on a
-  // page DROPS a default bubble at the pointer (and STAYS in drop mode —
-  // multiple drops); Esc / a click away exits. The button's re-click exits
-  // via its own onClick (this effect's click handler ignores it).
   useEffect(() => {
     if (!bubbleDropMode) return undefined
     // Rect-based hit test (owner 4.1): the old elementsFromPoint walk missed
@@ -3237,26 +3288,32 @@ export default function ComicEditor({
     }
     const onClick = (e) => {
       const t = e.target
-      if (t instanceof Element && t.closest('.bubble-toolbar-btn')) return  // the toggle owns it
+      // The bubble's chrome (body arms / bin removes / carousel flips), the
+      // page's bin and the '+' are INTERACTIVE — they pass through to their
+      // own handlers (CAPTURE runs before them, so this exclusion is what
+      // lets them work while drop mode is on); the dropper button itself is
+      // excluded so a re-click toggles it instead of dropping.
+      if (t instanceof Element && t.closest('.bubble-shape, .page-bin, .cap-plus, .bubble-toolbar-btn')) return
       const o = overlayAt(e)
       if (o) {
         e.preventDefault()
-        e.stopPropagation()   // no page-activate, no bubble-arm, no figure default
+        e.stopPropagation()   // no page-activate, no figure default
         const rect = o.getBoundingClientRect()
         const pid = Number(o.getAttribute('data-page-id'))
         const pageH = pageHFor(pid)
         dropBubbleAt(pid,
           ((e.clientX - rect.left) / rect.width) * 100,
           ((e.clientY - rect.top) / rect.height) * pageH)
-        return   // STAY in drop mode (multiple drops)
+        return   // STAY in drop mode (multiple drops — owner's working flow)
       }
-      exitDropMode()   // a click away → exit
+      // A click away does NOTHING (round 4: only Esc / the button re-click
+      // deactivate the dropper — the owner's working behaviour, kept).
     }
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        exitDropMode()
+        exitDropMode()   // Esc deactivates the dropper (owner issue 1)
       }
     }
     window.addEventListener('pointermove', onMove)
@@ -3297,7 +3354,7 @@ export default function ComicEditor({
   // (the bubble moves to that page's array + the dashed cue); release without
   // movement is a CLICK (the onClick arms the editor in typing mode).
   const onBubblePointerDown = useCallback((e, pageId, index) => {
-    if (picking || e.button !== 0 || bubbleDropRef.current) return
+    if (picking || e.button !== 0) return
     const page = findPage(pageId)
     const b = page && page.bubbles ? page.bubbles[index] : null
     if (!b) return
@@ -3493,7 +3550,6 @@ export default function ComicEditor({
   const onBubbleClick = useCallback((e, pageId, index) => {
     e.stopPropagation()
     if (bubbleDragMovedRef.current) { bubbleDragMovedRef.current = false; return }
-    if (bubbleDropRef.current) return  // drop mode owns the click (the drop handler)
     // 2026-09-27 user fix (pt 14b) — clicking an EXISTING bubble = TYPING
     // mode: arm straight on the dialogue param (the old "arm param 0" made
     // the owner hunt for the text field; the panel opens on the text).
@@ -3546,7 +3602,8 @@ export default function ComicEditor({
   // also fire while a bubble is armed):
   //   Tab          → keep the value, arm the NEXT param (param 7 → commit)
   //   Shift+Tab    → the previous param (param 0 = no-op)
-  //   Esc          → commit + disarm
+  //   Esc          → commit + disarm (round 3: the panel STAYS — only the
+  //                  editor-heading toggle hides it)
   //   1 / 2        → CONTEXT-DEPENDENT (2026-09-27 user fix, pt 5): armed
   //                  param 0 (type) → Speech(1)/Thought(2); armed param 6
   //                  (orientation) → Horizontal(1)/Vertical(2); on any other
@@ -3592,7 +3649,9 @@ export default function ComicEditor({
       }
     }
     window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+    }
   }, [bubbleEdit, disarmBubble, bubbleFocusParam])
 
   // Focus the armed param's first field — on ARM and on a Tab/Shift+Tab
@@ -3610,33 +3669,37 @@ export default function ComicEditor({
     bubblePrevParamRef.current = bubbleEdit.param
   }, [bubbleEdit, bubbleFocusParam])
 
-  // Click-away — a mousedown anywhere OUTSIDE the panel / overlay / toolbar
-  // button commits + disarms (CAPTURE: it runs before any field's blur, so
-  // the commit sees the final typed value).
-  useEffect(() => {
-    if (!bubbleEdit) return undefined
-    const onDocMouseDown = (e) => {
-      if (bubbleDropRef.current) return  // the dropper owns clicks (owner pt 3)
-      const t = e.target
-      if (t instanceof Element && t.closest('.bubble-panel, .bubble-overlay, .bubble-toolbar-btn')) return
-      disarmBubble(bubbleEdit.pageId)
-    }
-    document.addEventListener('mousedown', onDocMouseDown, true)
-    return () => document.removeEventListener('mousedown', onDocMouseDown, true)
-  }, [bubbleEdit, disarmBubble, bubbleDropRef])
+  // (Round 4, issue 1 corrected — no click-away auto-disarm of the MENU:
+  // the panel persists until the editor-heading toggle is turned off.
+  // The dropper effect handles the preview clicks; only Esc / the button
+  // deactivate it.)
 
   // A comic switch must not leak the PREVIOUS comic's armed editor or a
   // pending debounce: flush + disarm (the caption session's selectedId effect
   // is the same house pattern).
   const bubbleFirstSwitchRef = useRef(true)
+  // [B17 FIX — owner issue 1, rounds 5/6] Root cause of "typing a letter or
+  // dragging a slider collapses the panel to the hint card (and turns the
+  // dropper off after a drop)": this effect was keyed on `disarmBubble`,
+  // whose identity churns on EVERY bubble edit — edit → setPages → the
+  // derived selectedPages (new array) → regenerateText (deps
+  // [selectedPages]) → guardPreviewEdit → commitBubbles → disarmBubble —
+  // the B18 text-mode chain. Every churn re-ran this effect and disarmed the
+  // armed session (the owner's own diagnosis: "the updating happening in
+  // other parts of the app … are disarming the bubble"). The effect must
+  // fire ONLY on a real comic switch: call the LATEST disarm through a ref
+  // and key the effect on selectedId alone (house ref-sync pattern, like
+  // bubbleEditRef above).
+  const disarmBubbleRef = useRef(disarmBubble)
+  useEffect(() => { disarmBubbleRef.current = disarmBubble }, [disarmBubble])
   useEffect(() => {
     if (bubbleFirstSwitchRef.current) { bubbleFirstSwitchRef.current = false; return }
     const ed = bubbleEditRef.current
-    if (ed) disarmBubble(ed.pageId)
+    if (ed) disarmBubbleRef.current(ed.pageId)
     setBubbleTargetPageId(null)
-    setBubbleDropMode(false)   // a comic switch cancels drop mode too
-    setDropGhost(null)
-  }, [selectedId, disarmBubble])
+    setDropGhost(null)   // the MENU persists across the switch; the dropper
+    setBubbleDropMode(false)   // (placement tool) deactivates — original pt 14b
+  }, [selectedId])
 
   // Unmount best-effort: save whatever is pending (the component's state
   // writes become no-ops after unmount — the PATCH is the point).
@@ -4809,21 +4872,27 @@ export default function ComicEditor({
       <div className="comic-split">
         {/* LEFT — the editor pane: comic select + create form + dropzone + page list. */}
         <div className="comic-left">
-         {/* B17 round 11 (owner issue 1) — the armed bubble's editor: a
-             REGULAR in-flow panel at the TOP of the left pane (above the
-             tiles, left of the preview). It REPLACES the comic pickers
-             while a bubble is armed (select / theme / dropzone are hidden)
-             and is GONE the moment no bubble is armed — no hover popup, no
-             absolute overlay (the old popup covered the preview and ate
-             the dropper's clicks — the "can't drop more than one bubble"
-             bug). NINE params, Tab / Shift+Tab walk 0..8 (type → size →
-             font → x/y → W:H → rotation → tail → H/V → dialogue); Tab
-             WRAPS dialogue → type; Esc + click-away commit + disarm
-             (commitBubbles flushes the debounce). 1/2 is CONTEXT-
-             DEPENDENT (param 0 = type, param 7 = H/V). × removes the
-             bubble (one undo entry covers the armed session). */}
-         {armedBubble ? (
-           <div className="bubble-panel" role="group" aria-label="Bubble editor">
+         {/* B17 round 3 (owner issue 1) — the BUBBLE MODE panel: a REGULAR
+             in-flow card at the TOP of the left pane (above the tiles, left
+             of the preview). BUBBLE MODE (the editor-heading toggle, next
+             to Text Mode) REPLACES the comic pickers with this panel — and
+             the slot is pinned to the pickers' MEASURED height, so the
+             tiles never shift when the mode toggles. The panel STAYS ON
+             until the toggle is turned off (no auto-disappear): with a
+             bubble armed it shows NINE params (Tab / Shift+Tab walk 0..8:
+             type → size → font → x/y → W:H → rotation → tail → H/V →
+             dialogue; Tab WRAPS dialogue → type; Esc commits + disarms but
+             the panel stays; 1/2 is CONTEXT-DEPENDENT — param 0 = type,
+             param 7 = H/V; × removes the bubble, one undo entry per armed
+             session); with none armed it shows the canvas hint. Arming a
+             bubble (a preview click or a drop) auto-turns the mode on. */}
+         <div
+           className="left-slot"
+           style={bubbleMode && pickerSlotH != null ? { height: pickerSlotH } : undefined}
+         >
+           {bubbleMode ? (
+             <div className="bubble-panel" role="group" aria-label="Bubble editor">
+               {armedBubble ? (<>
              <span className="bubble-panel-title">
                Bubble {bubbleEdit.index + 1}{armedBubbleCount > 1 ? ` / ${armedBubbleCount}` : ''}
              </span>
@@ -5090,7 +5159,7 @@ export default function ComicEditor({
                      if (e.key === 'Enter') {
                        e.preventDefault()
                        e.stopPropagation()
-                       disarmBubble(bubbleEdit.pageId)
+                       commitBubbles(bubbleEdit.pageId)   // round 3: commit, stay armed (no auto-disarm)
                      }
                    }}
                  />
@@ -5112,9 +5181,18 @@ export default function ComicEditor({
              {bubbleSave === 'error' ? (
                <span className="bubble-panel-error" role="alert">{bubbleError || 'Bubble save failed'}</span>
              ) : null}
-           </div>
-         ) : null}
-         {!armedBubble ? (<>
+              </>) : (
+                <div className="bubble-panel-empty">
+                  <span className="bubble-panel-title">Bubble mode</span>
+                  <p className="bubble-panel-hint">
+                    Click a bubble in the preview to edit it, or click a page to drop a new one.
+                    The panel stays until you turn Bubble mode off in the heading.
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="picker-slot" ref={pickerSlotRef}>
           <label htmlFor="comic-select">Comic</label>
           {/* B18 round 6, issue 7 — the unsaved comic is RED the moment it
               shows, not only on hover. Native <select> dropdowns largely
@@ -5288,8 +5366,10 @@ export default function ComicEditor({
                 Drop a batch of images here · Ctrl+V or click to paste · double-click to pick files
               </span>
             )}
-          </div>
-         </>) : null}
+            </div>
+            </div>
+          )}
+         </div>
           <input
             ref={fileInputRef}
             type="file"
@@ -5322,8 +5402,10 @@ export default function ComicEditor({
               <h3 className="heading-title">
                 {(textMode ? 'Text' : 'Media') + ' — ' + (selectedComic ? selectedComic.title : 'Untitled')}
                 {reordering ? <span className="muted" style={{ fontWeight: 400 }}> — reordering…</span> : null}
-                {bubbleSave === 'saving' ? <span className="heading-saved" role="status">Saving…</span> : null}
-                {bubbleSave === 'saved' ? <span className="heading-saved" role="status">Saved</span> : null}
+                {bubbleSave === 'saving' ? <span className="heading-saved" role="status">Saving bubble…</span> : null}
+                {bubbleSave === 'saved' ? <span className="heading-saved" role="status">Bubble saved</span> : null}
+                {captionSave === 'saving' ? <span className="heading-saved" role="status">Saving caption…</span> : null}
+                {captionSave === 'saved' ? <span className="heading-saved" role="status">Caption saved</span> : null}
               </h3>
               <div className="heading-controls">
               <div className="heading-left">
@@ -5341,6 +5423,27 @@ export default function ComicEditor({
                   onClick={handleModeToggle}
                 >
                   Text Mode
+                </button>
+                {/* B17 round 4 (owner issue 1, corrected) — the BUBBLE MODE
+                    toggle: the SAME pill as Text Mode, right next to it.
+                    Controls ONLY the bubble editing MENU (the panel at the
+                    top of the left pane, same size as the pickers it
+                    replaces) — for editing EXISTING bubbles. The preview
+                    toolbar's "Bubble" button is the SEPARATE dropper
+                    (placement) tool. OFF → any armed bubble is saved first
+                    + the pickers come back. This is the ONLY way the panel
+                    hides (no auto-disappear). */}
+                <button
+                  type="button"
+                  className={'preview-toggle mode-toggle' + (bubbleMode ? ' preview-toggle--on' : '')}
+                  aria-pressed={bubbleMode}
+                  disabled={!pages.some(pg => pg.file_path) || picking}
+                  title={bubbleMode
+                    ? 'Bubble mode ON — the editing panel stays at the top of this pane; turn it OFF here (any armed bubble is saved first)'
+                    : 'Bubble mode — the editing panel for existing bubbles (the toolbar "Bubble" button is the separate drop tool)'}
+                  onClick={toggleBubbleMode}
+                >
+                  Bubble Mode
                 </button>
                 {(textDirty || hasDraftForSelected) ? (
                   <span className="unsaved-badge" title="This comic has unsaved text-mode edits (shared across browsers).">Unsaved text mode edits.</span>
@@ -5573,18 +5676,21 @@ export default function ComicEditor({
             The toggle switches between ALL pages and the ACTIVE page only. */}
         <div className="comic-right">
           <h3 className="preview-heading" style={{ margin: '18px 0 8px' }}>
-            {/* Owner pt 1 — toolbar row L→R: Bubble (left), Preview (centred
-                over the preview), "active page only", Delete (right). A
-                3-column grid (1fr auto 1fr) centres "Preview" exactly over the
-                preview pane; the armed panel pops over the comic area (left),
-                never blocking the preview. */}
+            {/* Owner pt 1 — toolbar row: Bubble (left, the dropper), Preview
+                (centred over the preview), "active page only", Delete
+                (right). A 3-column grid (1fr auto 1fr) centres "Preview"
+                exactly over the preview pane. */}
             <span className="preview-heading-side preview-heading-left">
-              {/* B17 substep 2 (revised, pt 14b) — the "Bubble" button:
-                  ALWAYS visible, ALWAYS labelled "Bubble". Toggles the
-                  DROPPER (a click on ANY media page drops a default bubble;
-                  multiple allowed; Esc / re-click exits). Clicking an
-                  EXISTING bubble in the preview arms it in typing mode.
-                  Disabled only when NO page has an image (or while picking). */}
+              {/* B17 (owner issue 1, corrected) — the "Bubble" button: the
+                  DROPPER (placement tool), back where it belongs (top-left
+                  of this toolbar). ALWAYS visible, ALWAYS labelled "Bubble".
+                  Toggles drop mode: a ghost follows the cursor over any
+                  media page, a click DROPS a default bubble (multiple
+                  drops — the mode STAYS on); Esc or a re-click deactivates
+                  it. It is a SEPARATE tool from the editor-heading "Bubble
+                  Mode" toggle (the editing menu). Clicking an EXISTING
+                  bubble arms it in the menu. Disabled only when NO page has
+                  an image (or while picking). */}
               {activePage ? (
                 <button
                   type="button"
@@ -5593,9 +5699,7 @@ export default function ComicEditor({
                   aria-pressed={bubbleDropMode}
                   title={bubbleDropMode
                     ? 'Bubble drop mode ON — click a page to drop a bubble (Esc or this button exits)'
-                    : 'Bubble drop mode — move over a page and click to place a bubble (multiple allowed); click a bubble to edit its text'}
-                  onMouseEnter={() => setBubbleBtnHover(true)}
-                  onMouseLeave={() => setBubbleBtnHover(false)}
+                    : 'Bubble drop mode — move over a page and click to place a bubble (multiple allowed); click a bubble to edit it'}
                   onClick={() => toggleDropMode()}
                 >
                   Bubble
@@ -5636,15 +5740,11 @@ export default function ComicEditor({
                 <PageBinIcon />
                 {deleteCount > 1 ? `Delete ${deleteCount}` : 'Delete'}
               </button>
-              {/* 2026-09-27 user tweak — the transient save cues (Saving… /
-                  saved) live at the far right; 'saved' auto-hides after ~3 s.
-                  Only a FAILED save stays. */}
-              {captionSave === 'saving' ? (
-                <span className="caption-status muted" role="status">Saving caption…</span>
-              ) : null}
-              {captionSave === 'saved' ? (
-                <span className="caption-status muted" role="status">Caption saved</span>
-              ) : null}
+              {/* B17 round 3 (owner issue 1) — the transient caption save
+                  cues moved to the EDITOR heading (the title line, next to
+                  the bubble cues): they popped over this toolbar and shifted
+                  it — the owner: "they're messing with the toolbars". A
+                  FAILED caption save still shows on the caption bar itself. */}
             </span>
           </h3>
           {selectedPages.length === 0 ? (
@@ -6184,8 +6284,17 @@ export default function ComicEditor({
                                          : null
                                        // The bin sits at the bubble's top-right in PAGE space (never inside
                                        // the rotated group).
-                                       const binX = geo.cx + geo.rx * 0.7
-                                       const binY = geo.cy - geo.ry * 0.7
+                                       // On the VISIBLE rim: the ellipse rim for a speech bubble, the
+                                       // CLOUD rim for a thought — the cloud extends well past the
+                                       // ellipse, and the old ellipse-based spot put the bin INSIDE the
+                                       // cloud (owner round 10).
+                                       const binRim = isThought ? cloudRim(geo, theta, 45) : 0
+                                       const binX = isThought
+                                         ? geo.cx + binRim * Math.SQRT1_2
+                                         : geo.cx + geo.rx * 0.7
+                                       const binY = isThought
+                                         ? geo.cy - binRim * Math.SQRT1_2
+                                         : geo.cy - geo.ry * 0.7
                                        // Owner pt 9 — the GRABBABLE-STROKE hover: red stroke + the two-headed
                                        // directional resize cursor (nearest of the 8).
                                        const hovering = bubbleHover
@@ -6197,7 +6306,11 @@ export default function ComicEditor({
                                        const textCls = 'bubble-text'
                                          + (isBroken ? ' bubble-text--error' : '')
                                          + (isBare ? ' bubble-text--bare' : '')
-                                       const indY = geo.cy - geo.ry - 2.0
+                                       // 2 units above the VISIBLE rim — the cloud rim for a thought
+                                       // (the inscribed ellipse rim sits inside the cloud, owner round 10).
+                                       const indY = isThought
+                                         ? geo.cy - cloudRim(geo, theta, 90) - 2.0
+                                         : geo.cy - geo.ry - 2.0
                                        return (
                                          <g
                                            key={i}
