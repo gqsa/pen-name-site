@@ -814,8 +814,14 @@ if (process.env.ADMIN_USERNAME) {
   if (adminRow) {
     // Account exists (local machine, or pre-wipe state) — leave it alone.
   } else if (process.env.ADMIN_PASSWORD) {
-    await db.prepare('INSERT INTO users (username, password) VALUES (?, ?)')
-      .run(process.env.ADMIN_USERNAME, await hashPassword(process.env.ADMIN_PASSWORD));
+    // 2026-11-30 (Hostinger 503 fix): use bcrypt.hashSync + synchronous
+    // node:sqlite .run() — NO top-level await. Hostinger's Node runtime
+    // (lsnode.js) loads server.js via require(), which rejects an ESM graph
+    // containing top-level await (ERR_REQUIRE_ASYNC_MODULE). Render's runtime
+    // uses import() and tolerates it, which is why this only broke on Hostinger.
+    const hashed = bcrypt.hashSync(process.env.ADMIN_PASSWORD, BCRYPT_COST);
+    db.prepare('INSERT INTO users (username, password) VALUES (?, ?)')
+      .run(process.env.ADMIN_USERNAME, hashed);
     console.log(`[B2.1] created admin account "${process.env.ADMIN_USERNAME}" from env (fresh disk)`);
   } else {
     console.warn(`[B2.1] WARNING: ADMIN_USERNAME="${process.env.ADMIN_USERNAME}" is set but the account does not exist AND ADMIN_PASSWORD is not set — the admin area is unreachable. Set ADMIN_PASSWORD in the environment (see .env.example).`);
