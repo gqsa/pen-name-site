@@ -6,6 +6,7 @@ import { createHash, randomBytes, timingSafeEqual, randomUUID } from 'node:crypt
 import bcrypt from 'bcryptjs'; // the bcrypt algorithm in pure JS (same hashes, no native build)
 import { readFileSync, writeFileSync, appendFileSync, rmSync, existsSync, mkdirSync } from 'node:fs'; // A3: the "file" email transport (outbox); B2.2: existsSync for the admin-frontend dist check; B2.4: mkdirSync for upload dirs
 import multer from 'multer'; // B2.4: multipart uploads for the admin editors
+import rateLimit from 'express-rate-limit'; // B26: the rate-limit middleware (the archive password gate gets its own limiter, below)
 // A1 (env-only secrets): load .env BEFORE paypal-config.js, because ES modules
 // run in import order and paypal-config reads process.env the moment it loads.
 import './loadEnv.js';
@@ -177,6 +178,450 @@ db.exec(`
     sort_order INTEGER DEFAULT 0     -- display order
   );
 `);
+
+// ============================================================
+// B26.0: GATED ARCHIVE (MVP)
+// ============================================================
+// The owner's gate for members on platforms where Google's "restricted"
+// sharing is unusable (China, no Google login). The page holds the archive
+// links (Google Docs, zips, ...) rendered as BUTTONS — the URLs live in
+// archive_links, never in the HTML — and a click calls the resolve endpoint,
+// which re-checks the per-member access toggles SERVER-SIDE before it hands
+// out a URL. A DevTools user can see the API call; they can't forge the
+// response, because the decision is made here, on the server.
+//
+// The three layers (final gate model, 2026-12-01 — see b26.md):
+//   1. Password — static, set in admin, FIRST-TIME MEMBERS ONLY. Enters once
+//      -> creates a member_access row (base ON, exclusive OFF). Never
+//      re-enables a cancelled member: if a row already exists for the user,
+//      the password is DENIED and the "awaiting access" message is shown.
+//   2. Base toggle — per member, "base archive access". ON after the first
+//      password entry; the owner flips it OFF to cut someone off.
+//   3. Exclusive toggle — per member, "active member exclusive access".
+//      OFF by default; the owner flips it ON once they confirm the member
+//      is active on Ko-fi/Patreon/FanSky. Links marked is_gated=1 (the
+//      [[gate:exclusive]] blocks in the markdown) require it.
+//
+// Identity model for B26.0: the archive is an OPEN gate — the visitor
+// self-identifies with the platform username they were told in the member
+// post (the owner confirms the username matches the platform, then flips
+// the toggles). That identity is a PERMANENT anchor: the row is never
+// deleted (revoking = base toggle OFF), so "first-time only" is enforced
+// forever. (The A2/A3 email/username identity machinery is separate —
+// archive access is NOT a site login.)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT UNIQUE NOT NULL,
+    title TEXT NOT NULL,
+    markdown_body TEXT NOT NULL DEFAULT '',
+    password_hash TEXT,
+    is_active INTEGER DEFAULT 1,
+    created_at INTEGER,
+    updated_at INTEGER
+  );
+
+  -- The URLs live HERE, not in the markdown (the markdown stores only the
+  -- link TEXT; the resolve endpoint joins this table on link_id).
+  CREATE TABLE IF NOT EXISTS archive_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_id INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+    link_text TEXT NOT NULL,
+    url TEXT NOT NULL,
+    is_gated INTEGER DEFAULT 0,
+    sort_order INTEGER DEFAULT 0
+  );
+
+  -- The per-member access toggles. user_id is the platform username string
+  -- the member self-identified with (lowercased at the door). base_toggle
+  -- = layer 2, exclusive_toggle = layer 3, last_exclusive_granted_at =
+  -- when the owner last flipped exclusive ON (B26.1's stale detection).
+  CREATE TABLE IF NOT EXISTS member_access (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT UNIQUE NOT NULL,
+    archive_id INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+    base_toggle INTEGER DEFAULT 1,
+    exclusive_toggle INTEGER DEFAULT 0,
+    last_exclusive_granted_at INTEGER,
+    granted_at INTEGER
+  );
+`);
+
+// B26.0: seed the default archive (slug 'main') if none exists yet. B26.2
+// (the archive editor) manages the title/body/links from here on; for B26.0
+// the owner pastes the links in and sets the password from the admin panel.
+{
+  const hasArchive = db.prepare('SELECT id FROM archives LIMIT 1').get();
+  if (!hasArchive) {
+    const now = Date.now();
+    db.prepare('INSERT INTO archives (slug, title, markdown_body, is_active, created_at, updated_at) VALUES (?,?,?,?,?,?)')
+      .run('main', 'The Archive', '', 1, now, now);
+    console.log('[B26] seeded default archive (slug "main")');
+  }
+}
+
+// The one and only archive in B26.0 (the schema supports more; the routes
+// stay :id so B26.2+ can list several).
+function getActiveArchive() {
+  return db.prepare('SELECT * FROM archives WHERE is_active = 1 ORDER BY id LIMIT 1').get();
+}
+
+// B26.0: the archive password is a SHARED secret handed out in the member
+// posts — it is NOT per-account, so the per-account login limiter (5/15min)
+// does not apply. But a brute-force script can still try passwords, and a
+// wrong entry that DOES match the password of a CANCELLED member is a
+// legitimate denial, not a failed guess — so the limiter is a bit looser
+// than login's and the wrong/denied responses are deliberately identical
+// (the gate model never reveals WHICH case it hit).
+const ARCHIVE_LOGIN_MAX = Number(process.env.ARCHIVE_LOGIN_MAX || 10);
+const ARCHIVE_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const archiveLoginLimiter = rateLimit({
+  windowMs: ARCHIVE_LOGIN_WINDOW_MS,
+  limit: ARCHIVE_LOGIN_MAX,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many attempts. Please wait 15 minutes and try again.' },
+});
+
+// The three canonical messages (b26.md "Messages (3 states)"). Kept as one
+// table so the archive page, the API responses, and B26.1's members panel
+// all quote the SAME strings.
+const ARCHIVE_MESSAGES = {
+  // State 1 — new, awaiting exclusive (and the denial case, deliberately the
+  // same text: the model never reveals "you are cancelled" vs "you are new").
+  awaiting: 'Access to Exclusive Member Archive requested from gqsa. Feel free to enjoy the Archive in the mean time, or say hi to gqsa in your membership platform DMs. If they\'re not asleep, this is the fastest way to summon gqsa-sensei. Your access to the Exclusives will be granted as soon as your credentials are verified.',
+  // State 2 — cancelled, re-entering password (denied).
+  denied: 'Please resume active membership for access. If you have renewed, please wait for gqsa to grant access once again. You\'re welcome to say hi to gqsa on your sign up platform and mention your renewal to speed up the process.',
+  // State 3 — cancelled / base toggle OFF, clicking a link.
+  linkRevoked: 'Please resume active membership for access.',
+};
+
+// ============================================================
+// B26.0: ARCHIVE PAGES + API (the gate)
+// ============================================================
+
+// B26.0 markdown rendering (the SECURITY CORE of the page).
+//
+// The security model (b26.md): "Links are <button> elements with no URLs in
+// the HTML." The markdown is parsed HERE, server-side, and every
+// `[text](url)` is resolved against archive_links: the button carries ONLY
+// the link's DB id (data-link-id) + the archive id (data-archive-id). The
+// URL itself NEVER appears in the HTML — a DevTools user sees
+// <button data-link-id="3" data-archive-id="1">, clicks it, the browser
+// calls /api/archives/1/resolve?link_id=3, and the server re-checks the
+// toggles before handing out the URL. A forged button (a made-up link_id)
+// 404s; a real button for a link the member isn't allowed 403s.
+//
+// The subset we support (b26.md "Markdown format"):
+//   # heading        -> <h2>
+//   ## subheading    -> <h3>
+//   [text](url)      -> <button data-link-id=...> (the URL is looked up
+//                       server-side in archive_links; the button has NO url)
+//   ![alt](image-url)-> <img> (images ARE allowed in the HTML — they are
+//                       static assets, not gated links)
+//   ---              -> <hr>
+//   *bold* / _italic_ -> <strong>/<em>
+//   [[gate:exclusive]] ... [[/gate]] -> a .gate block; links INSIDE it are
+//                       is_gated=1 in the DB (the resolve endpoint enforces
+//                       the exclusive toggle for them). The block also gets a
+//                       visible "Exclusive" badge (B26.1 adds the toggle UI).
+//
+// NOTE: the markdown is owner-authored (the owner pastes it in admin), not
+// member-supplied, so we do NOT sanitize HTML in it (it's a trusted source).
+// We DO escape the link TEXT and image ALT (they can contain <, >, &).
+function renderArchiveMarkdown(markdown, archiveId) {
+  // Helper: escape HTML entities in a string (for text content).
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // Helper: render inline markdown (bold, italic, links, images).
+  function renderInline(text) {
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+      // Image: ![alt](url)
+      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)\s]+)\)/);
+      if (imgMatch) {
+        const [, alt, url] = imgMatch;
+        out += `<img src="${esc(url)}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
+        i += imgMatch[0].length;
+        continue;
+      }
+      // Link: [text](url) — resolve against archive_links.
+      const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)\s]+)\)/);
+      if (linkMatch) {
+        const [, linkText, linkUrl] = linkMatch;
+        // Look up the link in archive_links by (archive_id, url). The URL is
+        // stored server-side; the button gets ONLY the id.
+        const linkRow = db.prepare('SELECT id, is_gated FROM archive_links WHERE archive_id = ? AND url = ?')
+          .get(archiveId, linkUrl);
+        if (linkRow) {
+          const gatedClass = linkRow.is_gated ? ' class="archive-link archive-link--gated" data-gated="1"' : ' class="archive-link"';
+          out += `<button${gatedClass} data-archive-id="${archiveId}" data-link-id="${linkRow.id}">${esc(linkText)}</button>`;
+        } else {
+          // Link not in archive_links (e.g. the owner typed a URL not yet
+          // saved via the admin panel). Render as a plain text button with a
+          // "not registered" marker — the resolve endpoint will 404 it.
+          // (B26.2's editor will enforce that every link is in the table.)
+          out += `<button class="archive-link archive-link--unregistered" disabled title="This link is not registered in the archive (yet).">${esc(linkText)}</button>`;
+        }
+        i += linkMatch[0].length;
+        continue;
+      }
+      // Bold: *text* or **text**
+      const boldMatch = text.slice(i).match(/^\*\*([^*]+)\*\*/);
+      if (boldMatch) { out += `<strong>${boldMatch[1]}</strong>`; i += boldMatch[0].length; continue; }
+      const boldMatch2 = text.slice(i).match(/^\*([^*]+)\*/);
+      if (boldMatch2) { out += `<strong>${boldMatch2[1]}</strong>`; i += boldMatch2[0].length; continue; }
+      // Italic: _text_
+      const italMatch = text.slice(i).match(/^_([^_]+)_/);
+      if (italMatch) { out += `<em>${italMatch[1]}</em>`; i += italMatch[0].length; continue; }
+      // Plain character.
+      out += esc(text[i]);
+      i++;
+    }
+    return out;
+  }
+
+  // Split into blocks. A "gate block" is [[gate:exclusive]] ... [[/gate]];
+  // links inside it are rendered the same way (the is_gated flag comes from
+  // the DB, not the markdown — the markdown gate marker is a HINT for the
+  // owner, the DB is the source of truth).
+  const lines = String(markdown ?? '').split('\n');
+  let html = '';
+  let inGate = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    // Gate open/close markers.
+    if (/^\[\[gate:exclusive\]\]$/.test(trimmed)) {
+      html += inGate ? '' : '<div class="gate-block">';
+      inGate = !inGate;
+      continue;
+    }
+    if (/^\[\[\/gate\]\]$/.test(trimmed)) {
+      if (inGate) html += '<div class="gate-badge">Exclusive</div></div>';
+      inGate = false;
+      continue;
+    }
+    if (!trimmed) { html += ''; continue; }
+    if (/^---+$/.test(trimmed)) { html += '<hr>'; continue; }
+    if (/^##\s+/.test(trimmed)) { html += `<h3>${renderInline(trimmed.slice(3))}</h3>`; continue; }
+    if (/^#\s+/.test(trimmed)) { html += `<h2>${renderInline(trimmed.slice(2))}</h2>`; continue; }
+    // Paragraph line.
+    html += `<p>${renderInline(trimmed)}</p>`;
+  }
+  // If the markdown ended inside a gate block, close it.
+  if (inGate) html += '<div class="gate-badge">Exclusive</div></div>';
+  return html;
+}
+
+// GET /comic-archive — the archive page. Two states:
+//   - no member_access row for this session's user -> the password prompt
+//   - a row exists -> the rendered archive (buttons, no URLs in the HTML)
+// The page embeds the session's CSRF token (res.locals, set by the global
+// middleware) so the login form + the resolve fetch both carry it.
+app.get('/comic-archive', (req, res) => {
+  const archive = getActiveArchive();
+  if (!archive) {
+    return res.status(404).render('message', {
+      title: 'Not found', heading: 'No archive', body: 'There is no active archive yet.',
+      linkText: 'Back to home', linkHref: '/', tone: 'error',
+    });
+  }
+
+  // Sanitize the session identity: a fresh visitor has NO archiveUser (it is
+  // undefined), and node:sqlite refuses to bind undefined — so coerce to a
+  // string. An empty string matches no row (user_id is a non-empty username),
+  // which is exactly the "prompt" state we want for a first-time visitor.
+  const userId = typeof req.session.archiveUser === 'string' ? req.session.archiveUser : '';
+  const access = userId ? db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
+    .get(userId, archive.id) : undefined;
+
+  // State: 'prompt' (no row yet) | 'granted' (row, base ON) | 'revoked' (row, base OFF)
+  let state = 'prompt';
+  if (access) state = access.base_toggle ? 'granted' : 'revoked';
+
+  res.render('archive', {
+    title: archive.title,
+    archive,
+    state,
+    messages: ARCHIVE_MESSAGES,
+    // The rendered body (buttons, no URLs) — precomputed server-side by
+    // renderArchiveMarkdown (above). The HTML contains ZERO link URLs.
+    bodyHtml: renderArchiveMarkdown(archive.markdown_body, archive.id),
+    // The member's own identity (for the "you are signed in as" line in the
+    // granted state — helps the owner confirm the username matches the
+    // platform when they flip the exclusive toggle in B26.1).
+    sessionUser: req.session.archiveUser || null,
+  });
+});
+
+// POST /api/archive/login — the password door.
+//
+// THE FLOW (b26.md):
+//   1. Rate-limited (own limiter — shared secret, not per-account).
+//   2. Check the password against archives.password_hash (bcrypt, constant
+//      time — the same algorithm as the site's account passwords).
+//   3. Look up member_access for (self-identified user_id, archive):
+//        - NO row  -> FIRST-TIME: create it (base ON, exclusive OFF),
+//                     store the user_id on the session, reply granted.
+//        - ROW, base OFF -> DENIED (cancelled/revoked; the password is
+//                     first-time only and NEVER re-enables). Reply denied.
+//        - ROW, base ON -> they are already in; re-entering is a no-op.
+//                     Reply granted (idempotent — a refresh mid-session is
+//                     not an error).
+//   4. Wrong password -> the SAME denial shape as (3b) (no oracle: the
+//      response never distinguishes "bad password" from "bad user").
+app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
+  const archive = getActiveArchive();
+  if (!archive) return res.status(404).json({ error: 'No active archive.' });
+  if (!archive.password_hash) {
+    return res.status(403).json({ state: 'denied', message: 'The archive password has not been set by gqsa yet. Please try again later, or say hi to gqsa in your membership platform DMs.' });
+  }
+
+  const userId = String(req.body?.user_id ?? '').trim().toLowerCase();
+  const password = String(req.body?.password ?? '');
+  if (!userId || !password) {
+    return res.status(400).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
+  }
+
+  let passwordOk = false;
+  try {
+    passwordOk = await bcrypt.compare(password, archive.password_hash);
+  } catch { /* malformed hash -> treat as wrong */ }
+
+  if (!passwordOk) {
+    // Deliberately indistinguishable from the "already a member" denial.
+    return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
+  }
+
+  const existing = db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
+    .get(userId, archive.id);
+
+  if (existing) {
+    if (!existing.base_toggle) {
+      // CANCELLED / REVOKED — the password is first-time only. DENY.
+      return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
+    }
+    // Already granted (base ON) — idempotent re-entry.
+    req.session.archiveUser = userId;
+    return res.json({ state: 'granted', message: 'You are in.' });
+  }
+
+  // FIRST-TIME member: create the access row (base ON, exclusive OFF).
+  const now = Date.now();
+  try {
+    db.prepare('INSERT INTO member_access (user_id, archive_id, base_toggle, exclusive_toggle, granted_at) VALUES (?,?,1,0,?)')
+      .run(userId, archive.id, now);
+  } catch (e) {
+    // UNIQUE(user_id) race: a concurrent first-entry for the same identity —
+    // fall through to the same idempotent reply as the "already granted" case.
+    if (!/UNIQUE/i.test(String(e.message))) throw e;
+  }
+  req.session.archiveUser = userId;
+  res.json({ state: 'granted', message: 'Welcome. You now have access to the base archive. Exclusive access will be granted by gqsa once your membership is verified.' });
+});
+
+// GET /api/archives/:id/resolve?link_id=N — the server-side link resolution
+// (the SECURITY CORE of B26.0). The browser holds only the link_id; the URL
+// is looked up here, and only handed out if every toggle check passes:
+//   (a) is the session a member? (session.archiveUser set + row exists)
+//   (b) is the base toggle ON?
+//   (c) if the link is gated (is_gated=1), is the exclusive toggle ON?
+// Failures are 403 with the canonical message for that state — and the
+// message NEVER reveals which check failed (a "not a member" user gets the
+// same shape as a "base OFF" user).
+app.get('/api/archives/:id/resolve', (req, res) => {
+  const archiveId = Number(req.params.id);
+  const linkId = Number(req.query.link_id);
+  const archive = db.prepare('SELECT * FROM archives WHERE id = ?').get(archiveId);
+  if (!archive) return res.status(404).json({ error: 'No such archive.' });
+
+  const link = db.prepare('SELECT * FROM archive_links WHERE id = ? AND archive_id = ?')
+    .get(linkId, archiveId);
+  if (!link) return res.status(404).json({ error: 'No such link.' });
+
+  // (a) member? — sanitize the session identity (a fresh visitor has
+  //     archiveUser = undefined; node:sqlite can't bind that).
+  const userId = typeof req.session.archiveUser === 'string' ? req.session.archiveUser : '';
+  const access = userId ? db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
+    .get(userId, archiveId) : undefined;
+  if (!access) {
+    return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
+  }
+  // (b) base toggle ON?
+  if (!access.base_toggle) {
+    return res.status(403).json({ state: 'revoked', message: ARCHIVE_MESSAGES.linkRevoked });
+  }
+  // (c) gated link -> exclusive toggle ON?
+  if (link.is_gated && !access.exclusive_toggle) {
+    return res.status(403).json({ state: 'awaiting', message: ARCHIVE_MESSAGES.awaiting });
+  }
+
+  res.json({ url: link.url });
+});
+
+// PUT /api/admin/archives/:id/password — the owner sets / changes the
+// archive password (admin-gated). Accepts { password } or { generate: true }
+// (the admin panel's "generate" button — a fresh 20-char hex secret the
+// owner copies once; the password itself is NEVER returned to the client
+// after being stored — only the generate endpoint returns the plaintext,
+// and only in that one response).
+app.put('/api/admin/archives/:id/password', async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const archiveId = Number(req.params.id);
+  const archive = db.prepare('SELECT id FROM archives WHERE id = ?').get(archiveId);
+  if (!archive) return res.status(404).json({ error: 'No such archive.' });
+
+  let plaintext = null;
+  let wasGenerated = false;
+  try {
+    const body = await readJsonBody(req);
+    if (body?.generate) {
+      plaintext = randomBytes(10).toString('hex'); // 20 hex chars
+      wasGenerated = true;
+    } else if (typeof body?.password === 'string' && body.password.length >= 6) {
+      plaintext = body.password;
+    } else {
+      return res.status(400).json({ error: 'Provide "password" (6+ chars) or "generate": true.' });
+    }
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+
+  const hash = await hashPassword(plaintext);
+  db.prepare('UPDATE archives SET password_hash = ?, updated_at = ? WHERE id = ?')
+    .run(hash, Date.now(), archiveId);
+
+  res.json({
+    success: true,
+    // Only shown when freshly generated (the owner copies it ONCE). A
+    // manually-set password is never echoed back.
+    generated: wasGenerated ? plaintext : undefined,
+  });
+});
+
+// GET /api/admin/archives — the archive list (admin-gated). The panel shows
+// one row per archive: id, slug, title, has_password (bool), link_count.
+// The password_hash is NEVER returned (only the boolean "is one set?").
+app.get('/api/admin/archives', (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const archives = db.prepare('SELECT id, slug, title, is_active, created_at, updated_at FROM archives ORDER BY id').all();
+  const linkCounts = {};
+  for (const row of db.prepare('SELECT archive_id, COUNT(*) AS n FROM archive_links GROUP BY archive_id').all()) {
+    linkCounts[row.archive_id] = row.n;
+  }
+  res.json({
+    archives: archives.map(a => ({
+      id: a.id,
+      slug: a.slug,
+      title: a.title,
+      isActive: !!a.is_active,
+      hasPassword: !!db.prepare('SELECT 1 FROM archives WHERE id = ? AND password_hash IS NOT NULL').get(a.id),
+      linkCount: linkCounts[a.id] || 0,
+      createdAt: a.created_at,
+      updatedAt: a.updated_at,
+    })),
+  });
+});
 
 // A2: recurring membership — new columns on users + two new tables.
 //

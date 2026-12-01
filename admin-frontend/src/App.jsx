@@ -3,6 +3,7 @@ import Tracker from './Tracker.jsx'
 import StoryEditor from './StoryEditor.jsx'
 import ComicEditor from './ComicEditor.jsx'
 import MediaEditor from './MediaEditor.jsx'
+import ArchivePasswordPanel from './ArchivePasswordPanel.jsx' // B26.0 — the archive password panel
 
 // B2.2 — the admin shell.
 //
@@ -124,6 +125,12 @@ export default function App() {
           divider above serves for story/comic). */}
       <div className="section-divider" aria-hidden="true"></div>
       <MediaEditor csrfToken={state.csrfToken} />
+      {/* B26.0 — the archive password panel (the gate). A small, focused
+          section (not a full editor — B26.2 adds the archive editor). It
+          sets / changes the shared archive password with a "generate"
+          button. The member door is /comic-archive (the public page). */}
+      <div className="section-divider" aria-hidden="true"></div>
+      <ArchivePasswordPanel csrfToken={state.csrfToken} />
       {/* Page-bottom nav (moved 2026-10-01: it sat between the story and comic
           editors — the user wants it at the bottom of the page, centred). */}
       <p style={{ marginTop: '26px', textAlign: 'center' }}>

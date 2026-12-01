@@ -1,0 +1,206 @@
+<%- include('partials/head', { title: (typeof title !== 'undefined' && title) ? title : 'The Archive' }) %>
+<style>
+  /* B26.0 — archive page (the gate). Reuses the site theme from head.ejs;
+     adds only the archive-specific pieces (buttons, gate blocks, prompts). */
+  .archive-page { max-width: 720px; margin: 32px auto; padding: 0 16px; }
+  .archive-page h1 { font-size: 1.7rem; margin: .2em 0 .4em; }
+  .archive-page h2 { font-size: 1.25rem; margin: 1.4em 0 .5em; color: var(--accent); }
+  .archive-page h3 { font-size: 1.05rem; margin: 1.1em 0 .4em; color: var(--ink); }
+  .archive-page p { margin: .5em 0; }
+  .archive-page hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
+  .archive-page img { max-width: 100%; border-radius: 8px; margin: 12px 0; }
+  /* The archive link BUTTONS — no URLs in the HTML (the security model).
+     The click handler (below) calls the resolve endpoint; the button only
+     carries data-archive-id + data-link-id. */
+  .archive-link {
+    display: inline-block; margin: 4px 6px 4px 0; padding: 8px 14px;
+    background: var(--card); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 6px;
+    font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .archive-link:hover { border-color: var(--accent); background: var(--accent-soft); filter: none; }
+  .archive-link--gated { border-color: var(--accent); }
+  .archive-link--gated::after {
+    content: " Exclusive"; margin-left: 8px; padding: 1px 8px;
+    font-size: 11px; font-weight: 700; letter-spacing: .4px;
+    background: var(--accent); color: #fff; border-radius: 4px;
+  }
+  .archive-link--unregistered { opacity: .5; cursor: not-allowed; }
+  /* A [[gate:exclusive]] block — visually distinct (the "Exclusive" badge
+     sits at the top; the links inside are the gated ones). */
+  .gate-block {
+    border: 1px solid var(--accent); border-radius: 10px;
+    padding: 14px 16px; margin: 18px 0; background: var(--accent-soft);
+  }
+  .gate-badge {
+    display: inline-block; margin-bottom: 10px; padding: 3px 12px;
+    font-size: 12px; font-weight: 700; letter-spacing: .5px;
+    background: var(--accent); color: #fff; border-radius: 999px;
+  }
+  /* The state banners (prompt / granted / revoked). */
+  .archive-banner { border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin: 18px 0; }
+  .archive-banner--granted { border-color: #4ade80; background: rgba(74, 222, 128, .08); }
+  .archive-banner--denied, .archive-banner--revoked { border-color: #ff6b6b; background: rgba(255, 107, 107, .08); }
+  .archive-banner .msg { margin: 8px 0 0; line-height: 1.6; }
+  /* The login form (prompt state). */
+  .archive-login { margin: 18px 0; }
+  .archive-login input { margin: 6px 0 10px; }
+  .archive-login .err { color: #ff6b6b; margin: 8px 0 0; }
+  /* A small "you are in as" line (granted state). */
+  .archive-identity { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+</style>
+<div class="archive-page">
+  <h1><%= (typeof title !== 'undefined' && title) ? title : 'The Archive' %></h1>
+
+  <% if (state === 'prompt') { %>
+    <!-- STATE: PROMPT — no member_access row for this session yet. -->
+    <div class="archive-banner">
+      <p style="margin:0 0 4px; font-weight:600;">Members only.</p>
+      <p class="muted" style="margin:0;">
+        This is gqsa's archive for members. Enter the password you were sent
+        (in your Ko-fi / Patreon / FanSky member post) and your platform username.
+      </p>
+      <form class="archive-login" id="archive-login-form" novalidate>
+        <input type="hidden" name="csrf" value="<%= csrfToken %>">
+        <label>Platform username</label>
+        <input type="text" id="archive-user" name="user_id" required
+               placeholder="e.g. yourusername" autocomplete="off"
+               style="width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink);">
+        <label>Archive password</label>
+        <input type="password" id="archive-password" name="password" required
+               placeholder="••••••••" autocomplete="current-password"
+               style="width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink);">
+        <button type="submit" style="margin-top:8px;">Enter the archive</button>
+        <p class="err" id="archive-login-err" style="display:none; margin-top:10px;"></p>
+      </form>
+    </div>
+  <% } else if (state === 'granted') { %>
+    <!-- STATE: GRANTED — base toggle ON. The archive is open. -->
+    <div class="archive-banner archive-banner--granted">
+      <p style="margin:0; font-weight:600;">You're in.</p>
+      <p class="archive-identity">Signed in as <strong><%= sessionUser %></strong> — if that username doesn't match your platform, say hi to gqsa in your membership platform DMs so they can verify you.</p>
+    </div>
+  <% } else if (state === 'revoked') { %>
+    <!-- STATE: REVOKED — base toggle OFF. The member SEES the archive but
+         every link 403s with the "revoked" message. -->
+    <div class="archive-banner archive-banner--revoked">
+      <p style="margin:0; font-weight:600;">Access revoked.</p>
+      <p class="msg"><%= messages.linkRevoked %></p>
+    </div>
+  <% } %>
+
+  <% if (state !== 'prompt') { %>
+    <!-- The archive body (rendered server-side; buttons carry no URLs).
+         For 'revoked' the body still renders (so the member sees what they
+         are locked out of) but the resolve endpoint 403s every click. -->
+    <div class="archive-body">
+      <%- bodyHtml %>
+    </div>
+    <p style="margin-top:24px;"><a href="/">Back to home</a></p>
+  <% } %>
+</div>
+
+<script>
+  // B26.0 — the client-side wiring. Two jobs:
+  //   1. The login form (prompt state) -> POST /api/archive/login
+  //   2. The archive link buttons (granted/revoked state) -> GET /api/archives/:id/resolve?link_id=N
+  // Both use the session cookie (CSRF token for the POST, via the hidden
+  // field the global middleware checks). The resolve endpoint re-checks
+  // the toggles SERVER-SIDE — the button only carries the link id.
+  (function () {
+    var csrf = '<%= csrfToken %>';
+    var state = '<%= state %>';
+
+    // --- Login form (prompt state) ----------------------------------------
+    var form = document.getElementById('archive-login-form');
+    if (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var errEl = document.getElementById('archive-login-err');
+        errEl.style.display = 'none';
+        var userId = document.getElementById('archive-user').value.trim();
+        var password = document.getElementById('archive-password').value;
+        if (!userId || !password) {
+          errEl.textContent = 'Enter both your username and the password.';
+          errEl.style.display = 'block';
+          return;
+        }
+        var btn = form.querySelector('button[type=submit]');
+        btn.disabled = true;
+        fetch('/api/archive/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+          body: JSON.stringify({ user_id: userId, password: password }),
+        })
+          .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
+          .then(function (out) {
+            btn.disabled = false;
+            if (out.ok) {
+              // Granted — reload the page so the server re-renders in the
+              // 'granted' state (the session now has archiveUser set).
+              window.location.reload();
+            } else {
+              errEl.textContent = out.data.message || 'Access denied. Please try again or contact gqsa.';
+              errEl.style.display = 'block';
+              // Clear the password (hygiene — don't leave it in the field).
+              document.getElementById('archive-password').value = '';
+            }
+          })
+          .catch(function (err) {
+            btn.disabled = false;
+            errEl.textContent = 'Something went wrong. Please try again.';
+            errEl.style.display = 'block';
+          });
+      });
+    }
+
+    // --- Archive link buttons (granted/revoked state) ---------------------
+    // Every .archive-link button: on click, call the resolve endpoint. On
+    // 200, window.open(url, '_blank'). On 403/404, show the message in a
+    // small inline toast (and do NOT open anything).
+    if (state === 'granted' || state === 'revoked') {
+      var buttons = document.querySelectorAll('.archive-link[data-link-id]');
+      var toast = null;
+      function showToast(msg, isError) {
+        if (toast) toast.remove();
+        toast = document.createElement('div');
+        toast.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);' +
+          'background:' + (isError ? '#3a1a1a' : '#1a3a1a') + ';' +
+          'border:1px solid ' + (isError ? '#ff6b6b' : '#4ade80') + ';' +
+          'color:var(--ink);padding:10px 18px;border-radius:8px;font:inherit;z-index:9999;' +
+          'max-width:90vw;line-height:1.5;';
+        toast.textContent = msg;
+        document.body.appendChild(toast);
+        setTimeout(function () { if (toast) { toast.remove(); toast = null; } }, 6000);
+      }
+
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var archiveId = btn.getAttribute('data-archive-id');
+          var linkId = btn.getAttribute('data-link-id');
+          if (!archiveId || !linkId) return;
+          var original = btn.textContent;
+          btn.disabled = true;
+          fetch('/api/archives/' + encodeURIComponent(archiveId) + '/resolve?link_id=' + encodeURIComponent(linkId), {
+            headers: { Accept: 'application/json' },
+          })
+            .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
+            .then(function (out) {
+              btn.disabled = false;
+              if (out.ok && out.data.url) {
+                window.open(out.data.url, '_blank', 'noopener');
+              } else {
+                var msg = out.data.message || 'Access denied.';
+                showToast(msg, true);
+              }
+            })
+            .catch(function () {
+              btn.disabled = false;
+              showToast('Could not reach the server. Please try again.', true);
+            });
+        });
+      });
+    }
+  })();
+</script>
+<%- include('partials/footer') %>
