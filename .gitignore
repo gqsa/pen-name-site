@@ -51,6 +51,10 @@ scratch/
 # build step in B2.10 — last resort if it struggles: commit dist)
 admin-frontend/dist/
 
+# startup.log — the boot-time crash logger (Hostinger 503 diagnosis, 2026-11-30).
+# Written at the repo root on every start; local/dev copy stays out of git.
+startup.log
+
 # B2.4: upload artifacts (binary content, regenerable — Render's free-tier disk
 # is wiped on every restart per C3, and we re-upload test content each time)
 public/uploads/

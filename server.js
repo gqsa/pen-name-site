@@ -4,7 +4,7 @@ import session from 'express-session';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, timingSafeEqual, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs'; // the bcrypt algorithm in pure JS (same hashes, no native build)
-import { readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from 'node:fs'; // A3: the "file" email transport (outbox); B2.2: existsSync for the admin-frontend dist check; B2.4: mkdirSync for upload dirs
+import { readFileSync, writeFileSync, appendFileSync, rmSync, existsSync, mkdirSync } from 'node:fs'; // A3: the "file" email transport (outbox); B2.2: existsSync for the admin-frontend dist check; B2.4: mkdirSync for upload dirs
 import multer from 'multer'; // B2.4: multipart uploads for the admin editors
 // A1 (env-only secrets): load .env BEFORE paypal-config.js, because ES modules
 // run in import order and paypal-config reads process.env the moment it loads.
@@ -33,6 +33,30 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// ---------------------------------------------------------------------------
+// STARTUP LOG (Hostinger 503 diagnosis, 2026-11-30): hPanel for a Node.js
+// deployment does not expose a live Node stdout/stderr panel, so a boot-time
+// crash is invisible — the build log is clean, the web-server error log is
+// empty, and the site just 503s. This logger writes every console message and
+// every uncaught/unhandled error to a file at the repo root, which you can
+// open in hPanel → File Manager → startup.log. It never throws: a logging
+// failure must never be the thing that takes the server down.
+// ---------------------------------------------------------------------------
+const STARTUP_LOG = path.join(__dirname, 'startup.log');
+function logLine(msg) {
+  try {
+    const line = `${new Date().toISOString()} ${typeof msg === 'string' ? msg : JSON.stringify(msg)}\n`;
+    appendFileSync(STARTUP_LOG, line);
+  } catch { /* never let logging crash the server */ }
+}
+const _origLog = console.log, _origErr = console.error, _origWarn = console.warn;
+console.log = (...a) => { _origLog(...a); logLine(a.map(x => x instanceof Error ? x.stack : x).join(' ')); };
+console.error = (...a) => { _origErr(...a); logLine(a.map(x => x instanceof Error ? x.stack : x).join(' ')); };
+console.warn = (...a) => { _origWarn(...a); logLine(a.map(x => x instanceof Error ? x.stack : x).join(' ')); };
+process.on('uncaughtException', (e) => { logLine(`UNCAUGHT ${e && e.stack ? e.stack : e}`); process.exit(1); });
+process.on('unhandledRejection', (e) => { logLine(`UNHANDLED_REJECTION ${e && e.stack ? e.stack : e}`); });
+console.log(`[boot] ${new Date().toISOString()} starting server.js (node ${process.version}, cwd ${process.cwd()}, PORT=${process.env.PORT || '(unset)'} NODE_ENV=${process.env.NODE_ENV || '(unset)'})`);
 
 const app = express();
 
@@ -2124,6 +2148,12 @@ app.get('/logout', (req, res) => {
 //  Hostinger the platform often sets the port for you, so reading it from the
 //  environment instead of hard-coding it is the standard, portable approach.)
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
+  console.log(`[boot] READY — listening on port ${PORT}, pid ${process.pid}`);
+});
+server.on('error', (e) => {
+  console.error(`[boot] app.listen ERROR: ${e && e.stack ? e.stack : e}`);
+  logLine(`LISTEN_ERROR ${e && e.code || ''} ${e && e.message || e}`);
+  process.exit(1);
 });
