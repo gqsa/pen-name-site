@@ -31,7 +31,6 @@ import {
 } from './paypal-subscriptions.js';
 
 import path from 'node:path';
-import { spawnSync } from 'node:child_process'; // B2.2: boot-time SPA build (Render's build step is a bare `npm install`)
 import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1172,36 +1171,18 @@ function isAdmin(req) {
 // leaves an admin session.
 const ADMIN_DIST = path.join(__dirname, 'admin-frontend', 'dist');
 
-// B2.2 deploy self-heal (2026-09-27): the Render service's build step is a
-// bare `npm install` (its dashboard config), and its free-tier disk is wiped
-// on every cold start. Lifecycle hooks proved unreliable — Render's npm runs
-// workspace postinstall BEFORE the workspace deps exist (`vite: not found`,
-// 2026-09-27 deploy). So: at boot, if dist/ is missing, build it here while
-// the deps are still in node_modules. A failed or impossible build falls
-// through to the EJS page below exactly as before — the SPA is a
-// convenience, never a hard dependency.
+// 2026-11-30 (Hostinger 503 fix): the admin SPA is built in the DEPLOYMENT
+// BUILD PHASE — the `build` script in package.json (alias of build:admin) —
+// never at process startup. The old boot-time `vite build` (spawnSync) blocked
+// the event loop for up to 30s before app.listen() on every cold start; on a
+// host with no build step the build was killed before finishing, dist/ was
+// never written, and every restart paid the block again — the process never
+// became a healthy upstream (503). Startup must be fast and unconditional.
+// If dist/ is missing at runtime, log once and fall through: the EJS fallback
+// below (renderEjsAdmin) serves /admin. The SPA is a convenience, never a
+// hard dependency, and it never delays the server.
 if (!existsSync(path.join(ADMIN_DIST, 'index.html'))) {
-  const viteBin = [
-    path.join(__dirname, 'node_modules', 'vite', 'bin', 'vite.js'),
-    path.join(__dirname, 'admin-frontend', 'node_modules', 'vite', 'bin', 'vite.js'),
-  ].find((p) => existsSync(p));
-  if (viteBin) {
-    console.log('[B2.2] admin-frontend/dist missing at boot — running vite build now…');
-    const r = spawnSync(process.execPath, [viteBin, 'build'], {
-      cwd: path.join(__dirname, 'admin-frontend'),
-      stdio: 'inherit',
-      timeout: 30000, // 30s cap — if the host has no build step and dist/ is
-                      // missing, fail fast and fall through to the EJS admin
-                      // page instead of hanging the boot (Hostinger 503, 2026-11-30).
-    });
-    if (r.status === 0) {
-      console.log('[B2.2] admin-frontend/dist built at boot');
-    } else {
-      console.warn(`[B2.2] boot-time vite build failed (exit ${r.status ?? 'signal'}) — /admin will serve the EJS page`);
-    }
-  } else {
-    console.warn('[B2.2] admin-frontend/dist missing and vite not found in node_modules — /admin will serve the EJS page. Run `npm install && npm run build:admin`.');
-  }
+  console.warn('[B2.2] admin-frontend/dist/index.html missing at runtime — /admin will serve the EJS page. Run `npm run build:admin` (the deploy build phase does this).');
 }
 
 // The implementation tracker: the A/B/C roadmap with done = checked.
