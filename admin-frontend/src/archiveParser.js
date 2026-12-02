@@ -1,67 +1,63 @@
 // B26.2 — archive markdown → HTML (shared between the admin preview and
 // the public page's server-side renderer).
 //
+// The markdown IS the source of truth — there is no link registry.
+// Links render as buttons with data-link-url (matching the public page);
+// the admin preview shows them as clickable anchors for convenience.
+//
 // Supports:
 //   # heading          → <h2>
 //   ## subheading      → <h3>
 //   ---                → <hr>
-//   [text](url)        → <button class="archive-link"> (resolved against
-//                        the link registry — the admin preview passes a
-//                        Set of registered URLs; the server passes the DB)
+//   [text](url)        → <button class="archive-link"> (public) / <a> (preview)
 //   ![alt](url)        → <img>
 //   *bold* / **bold**  → <strong>
 //   _italic_           → <em>
+//   ^superscript^      → <sup>
 //   [[gate:exclusive]] → <div class="gate-block"><div class="gate-badge">Exclusive</div>
 //   [[/gate]]          → </div>
+//   blank line         → <br> (spacing control)
 //   (plain text)       → <p>
-//
-// The `linkRegistry` parameter:
-//   - admin preview: a Map of url → { id, isGated } (fetched from the API)
-//   - server:        a function url → { id, isGated } (DB lookup)
-//   - null/undefined: links render as plain <a> tags (fallback)
 
-export default function renderArchiveMarkdown(markdown, linkRegistry) {
+export default function renderArchiveMarkdown(markdown, isPreview = true) {
   const esc = s => String(s ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-  function lookupLink(url) {
-    if (!linkRegistry) return null;
-    if (typeof linkRegistry === 'function') return linkRegistry(url) || null;
-    if (linkRegistry instanceof Map) return linkRegistry.get(url) || null;
-    return null;
-  }
-
   function renderInline(text) {
     let out = '';
     let i = 0;
     while (i < text.length) {
-      // Image: ![alt](url) — allow parentheses in the URL (e.g. thumbnail(8).jpeg)
-      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
-      if (imgMatch) {
-        const [, alt, url] = imgMatch;
-        out += `<img src="${url}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
-        i += imgMatch[0].length;
+      // Media: ![alt](url) — images and short video clips (the file extension
+      // decides the element). Same markdown syntax as images.
+      const mediaMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
+      if (mediaMatch) {
+        const [, alt, url] = mediaMatch;
+        const ext = (url.match(/\.(mp4|webm|ogv|mov)(?:\?|$)/i)?.[1] || '').toLowerCase();
+        if (ext) {
+          out += `<div class="media-wrap"><video class="archive-media" src="${esc(url)}" alt="${esc(alt)}" autoplay muted loop playsinline style="max-width:100%;border-radius:8px;margin:12px 0;"></video><button type="button" class="media-mute" title="Unmute" aria-label="Toggle sound">🔇</button></div>`;
+        } else {
+          out += `<img src="${esc(url)}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
+        }
+        i += mediaMatch[0].length;
         continue;
       }
       // Link: [text](url) — allow parentheses in the URL
       const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)]+)\)/);
       if (linkMatch) {
         const [, linkText, linkUrl] = linkMatch;
-        const linkRow = lookupLink(linkUrl);
-        if (linkRow) {
-          // Registered link: render as a button (matches the public page).
-          const gatedClass = linkRow.isGated
-            ? ' class="archive-link archive-link--gated" data-gated="1"'
-            : ' class="archive-link"';
-          out += `<button${gatedClass} data-link-id="${linkRow.id}">${esc(linkText)}</button>`;
+        const gatedClass = inGate ? ' class="archive-link archive-link--gated" data-gated="1"' : ' class="archive-link"';
+        if (isPreview) {
+          // Admin preview: button styled like the public page, but clickable
+          // (href on a <button> doesn't work, so we use an <a> with button
+          // styling via the .archive-link class).
+          out += `<a${gatedClass} href="${esc(linkUrl)}" target="_blank" rel="noopener">${esc(linkText)}</a>`;
         } else {
-          // Unregistered link: render as a clickable anchor so the preview
-          // actually follows the link (the public page uses buttons because
-          // it has a resolve endpoint; the preview doesn't need that).
-          out += `<a class="archive-link" href="${linkUrl}" target="_blank" rel="noopener">${esc(linkText)}</a>`;
+          // Public page: button with data-link-url (the resolve endpoint
+          // checks access before handing out the URL).
+          out += `<button${gatedClass} data-link-url="${esc(linkUrl)}">${esc(linkText)}</button>`;
         }
         i += linkMatch[0].length;
         continue;
@@ -74,12 +70,19 @@ export default function renderArchiveMarkdown(markdown, linkRegistry) {
       // Italic: _text_
       const ital = text.slice(i).match(/^_([^_]+)_/);
       if (ital) { out += `<em>${esc(ital[1])}</em>`; i += ital[0].length; continue; }
+      // Superscript: ^text^ (Pandoc-style)
+      const sup = text.slice(i).match(/^\^([^^]+)\^/);
+      if (sup) { out += `<sup>${esc(sup[1])}</sup>`; i += sup[0].length; continue; }
       // Plain character.
       out += esc(text[i]);
       i++;
     }
     return out;
   }
+
+  // One tab = 8 non-breaking spaces, so indentation survives HTML's
+  // whitespace collapsing (bare \t and spaces would render as one space).
+  const TAB = '\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0';
 
   const lines = String(markdown ?? '').split('\n');
   let html = '';
@@ -104,11 +107,18 @@ export default function renderArchiveMarkdown(markdown, linkRegistry) {
       continue;
     }
 
-    if (!trimmed) continue;
+    if (!trimmed) {
+      // Blank line = vertical space.
+      html += '<br>';
+      continue;
+    }
     if (/^---+$/.test(trimmed)) { html += '<hr>'; continue; }
     if (/^##\s+/.test(trimmed)) { html += `<h3>${renderInline(trimmed.slice(3))}</h3>`; continue; }
     if (/^#\s+/.test(trimmed)) { html += `<h2>${renderInline(trimmed.slice(2))}</h2>`; continue; }
-    html += `<p>${renderInline(trimmed)}</p>`;
+    // Paragraph: keep leading tabs/spaces as a visible indent (tab = 4 nbsp).
+    const indent = (line.match(/^[\t ]+/) || [''])[0]
+      .replace(/\t/g, TAB).replace(/ /g, '\u00A0');
+    html += `<p>${indent}${renderInline(trimmed)}</p>`;
   }
 
   if (inGate) html += '<div class="gate-badge">Exclusive</div></div>';

@@ -7,6 +7,18 @@
   .archive-page p { margin: .5em 0; }
   .archive-page hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
   .archive-page img { max-width: 100%; border-radius: 8px; margin: 12px 0; }
+  .media-wrap { position: relative; display: inline-block; margin: 12px 0; }
+  .media-wrap .archive-media { max-width: 100%; border-radius: 8px; display: block; }
+  .media-mute {
+    position: absolute; bottom: 8px; right: 8px;
+    width: 30px; height: 30px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.6); color: #fff;
+    border: none; border-radius: 6px; cursor: pointer;
+    font-size: 14px; opacity: 0; transition: opacity 0.2s;
+  }
+  .media-wrap:hover .media-mute { opacity: 1; }
+  .media-mute:hover { background: rgba(0,0,0,0.8); }
   .archive-link {
     display: inline-block; margin: 4px 6px 4px 0; padding: 8px 14px;
     background: var(--card); color: var(--ink);
@@ -183,7 +195,7 @@
 
     // --- Archive link buttons ---
     if (state === 'granted' || state === 'revoked') {
-      var buttons = document.querySelectorAll('.archive-link[data-link-id]');
+      var buttons = document.querySelectorAll('.archive-link[data-link-url]');
       var toast = null;
       function showToast(msg, isError) {
         if (toast) toast.remove();
@@ -200,10 +212,10 @@
       buttons.forEach(function (btn) {
         btn.addEventListener('click', function () {
           var archiveId = btn.getAttribute('data-archive-id');
-          var linkId = btn.getAttribute('data-link-id');
-          if (!archiveId || !linkId) return;
+          var linkUrl = btn.getAttribute('data-link-url');
+          if (!archiveId || !linkUrl) return;
           btn.disabled = true;
-          fetch('/api/archives/' + encodeURIComponent(archiveId) + '/resolve?link_id=' + encodeURIComponent(linkId), {
+          fetch('/api/archives/' + encodeURIComponent(archiveId) + '/resolve?link_url=' + encodeURIComponent(linkUrl), {
             headers: { Accept: 'application/json' },
           })
             .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
@@ -222,6 +234,30 @@
         });
       });
     }
+
+    // --- Video mute toggle (hover to reveal) ---
+    document.querySelectorAll('.media-mute').forEach(function (btn) {
+      var video = btn.closest('.media-wrap').querySelector('video');
+      if (!video) return;
+
+      // Hide the button if the video has no audio track.
+      video.addEventListener('loadedmetadata', function () {
+        if (video.muted) {
+          video.muted = false;
+          setTimeout(function () {
+            if (video.muted) btn.style.display = 'none';
+            else video.muted = true;
+          }, 50);
+        }
+      });
+
+      btn.addEventListener('click', function () {
+        video.muted = !video.muted;
+        btn.textContent = video.muted ? '\uD83D\uDD07' : '\uD83D\uDD0A';
+        btn.title = video.muted ? 'Unmute' : 'Mute';
+        if (!video.muted) video.play().catch(function () {});
+      });
+    });
   })();
 </script>
 <%- include('partials/footer') %>

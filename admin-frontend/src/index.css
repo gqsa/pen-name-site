@@ -40,6 +40,41 @@ button:disabled { opacity: .55; cursor: default; }
 .btn--danger { background: #d64545; color: #fff; }
 .btn--danger:hover { background: #b93a3a; }
 .checklist { list-style: none; padding: 0; }
+
+/* Archive link buttons — shared between the public archive page (views/archive.ejs)
+   and the admin preview (ArchiveEditor.jsx). The public page styles them in
+   archive.ejs; the admin SPA needs the same rules here. */
+.archive-link {
+  display: inline-block; margin: 4px 6px 4px 0; padding: 8px 14px;
+  background: var(--card); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px;
+  font: inherit; font-weight: 600; cursor: pointer; text-decoration: none;
+}
+.archive-link:hover { border-color: var(--accent); background: var(--accent-soft); filter: none; text-decoration: none; }
+.archive-link--gated { border-color: var(--accent); }
+.archive-link--gated::after {
+  content: " Exclusive"; margin-left: 8px; padding: 1px 8px;
+  font-size: 11px; font-weight: 700; letter-spacing: .4px;
+  color: var(--accent); background: var(--accent-soft); border-radius: 4px;
+}
+
+/* Short looping video clips — no controls, no chrome, just a living preview. */
+.media-wrap {
+  position: relative; display: inline-block; margin: 12px 0;
+}
+.media-wrap .archive-media {
+  max-width: 100%; border-radius: 8px; display: block;
+}
+.media-mute {
+  position: absolute; bottom: 8px; right: 8px;
+  width: 30px; height: 30px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.6); color: #fff;
+  border: none; border-radius: 6px; cursor: pointer;
+  font-size: 14px; opacity: 0; transition: opacity 0.2s;
+}
+.media-wrap:hover .media-mute { opacity: 1; }
+.media-mute:hover { background: rgba(0,0,0,0.8); }
 .checklist li { margin: 8px 0; display: flex; align-items: center; gap: 8px; }
 .checklist input[type=checkbox] { width: auto; margin: 0; }
 
@@ -213,7 +248,11 @@ body.section-resizing, body.section-resizing * { cursor: ns-resize; user-select:
   0%, 100% { border-color: var(--accent); color: var(--ink); background: var(--accent-soft); }
   50% { border-color: var(--accent); color: #fff; background: var(--accent); }
 }
-.unsaved-badge { color: var(--accent); font-size: 12px; font-weight: 600; }
+.unsaved-badge { color: var(--accent); font-size: 12px; font-weight: 600; animation: unsaved-badge-pulse 2s ease-in-out infinite; }
+@keyframes unsaved-badge-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
 .text-btn { padding: 6px 14px; font-size: 13px; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; font-weight: 600; }
 .text-btn:hover { border-color: var(--accent); }
 .text-btn--primary { background: var(--accent); color: #fff; border-color: var(--accent); }

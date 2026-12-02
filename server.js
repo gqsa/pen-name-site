@@ -121,6 +121,11 @@ app.use((req, res, next) => {
   //   <input type="hidden" name="csrf" value="${res.locals.csrfToken}">
   res.locals.csrfToken = getCsrfToken(req);
 
+  // Global session user + admin flag — the footer partial (and any other
+  // server-rendered page) can show "Admin" without every route passing it.
+  res.locals.sessionUser = req.session?.username || null;
+  res.locals.isAdmin = !!(req.session?.username && process.env.ADMIN_USERNAME && req.session.username === process.env.ADMIN_USERNAME);
+
   // A2: PayPal's webhook is a SERVER-TO-SERVER call — it can't carry our
   // browser's CSRF token (it has no browser, no session cookie). Its
   // authenticity comes from the RSA signature the /paypal-webhook route
@@ -359,6 +364,25 @@ const ARCHIVE_MESSAGES = {
 // NOTE: the markdown is owner-authored (the owner pastes it in admin), not
 // member-supplied, so we do NOT sanitize HTML in it (it's a trusted source).
 // We DO escape the link TEXT and image ALT (they can contain <, >, &).
+
+// Check whether a URL appears inside a [[gate:exclusive]] ... [[/gate]] block
+// in the markdown. The gate marker is the source of truth for gating — no
+// separate DB registry needed.
+function isLinkGatedInMarkdown(markdown, url) {
+  if (!markdown || !url) return false;
+  const gateOpen = /[[gate:exclusive]]/i;
+  const gateClose = /[[\/gate]]/i;
+  // Walk through the markdown, tracking whether we're inside a gate block.
+  let inGate = false;
+  const lines = markdown.split('\n');
+  for (const line of lines) {
+    if (gateOpen.test(line)) { inGate = true; continue; }
+    if (gateClose.test(line)) { inGate = false; continue; }
+    if (inGate && line.includes(url)) return true;
+  }
+  return false;
+}
+
 function renderArchiveMarkdown(markdown, archiveId) {
   // Helper: escape HTML entities in a string (for text content).
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -367,32 +391,30 @@ function renderArchiveMarkdown(markdown, archiveId) {
     let out = '';
     let i = 0;
     while (i < text.length) {
-      // Image: ![alt](url) — allow parentheses in the URL (e.g. thumbnail(8).jpeg)
-      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
-      if (imgMatch) {
-        const [, alt, url] = imgMatch;
-        out += `<img src="${url}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
-        i += imgMatch[0].length;
+      // Media: ![alt](url) — images and short video clips (same markdown
+      // syntax; the file extension decides the element).
+      const mediaMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
+      if (mediaMatch) {
+        const [, alt, url] = mediaMatch;
+        const ext = (url.match(/\.(mp4|webm|ogv|mov)(?:\?|$)/i)?.[1] || '').toLowerCase();
+        if (ext) {
+          // Short looping clip — no controls, no chrome, just a living preview.
+          // Mute toggle appears on hover (hidden for videos without audio).
+          out += `<div class="media-wrap"><video class="archive-media" src="${esc(url)}" alt="${esc(alt)}" autoplay muted loop playsinline style="max-width:100%;border-radius:8px;margin:12px 0;"></video><button type="button" class="media-mute" title="Unmute" aria-label="Toggle sound">🔇</button></div>`;
+        } else {
+          out += `<img src="${esc(url)}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
+        }
+        i += mediaMatch[0].length;
         continue;
       }
-      // Link: [text](url) — allow parentheses in the URL
+      // Link: [text](url) — the markdown IS the source of truth.
+      // The URL is stored in a data attribute; the resolve endpoint returns
+      // it after checking the member's access toggles.
       const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)]+)\)/);
       if (linkMatch) {
         const [, linkText, linkUrl] = linkMatch;
-        // Look up the link in archive_links by (archive_id, url). The URL is
-        // stored server-side; the button gets ONLY the id.
-        const linkRow = db.prepare('SELECT id, is_gated FROM archive_links WHERE archive_id = ? AND url = ?')
-          .get(archiveId, linkUrl);
-        if (linkRow) {
-          const gatedClass = linkRow.is_gated ? ' class="archive-link archive-link--gated" data-gated="1"' : ' class="archive-link"';
-          out += `<button${gatedClass} data-archive-id="${archiveId}" data-link-id="${linkRow.id}">${esc(linkText)}</button>`;
-        } else {
-          // Link not in archive_links (e.g. the owner typed a URL not yet
-          // saved via the admin panel). Render as a plain text button with a
-          // "not registered" marker — the resolve endpoint will 404 it.
-          // (B26.2's editor will enforce that every link is in the table.)
-          out += `<button class="archive-link archive-link--unregistered" disabled title="This link is not registered in the archive (yet).">${esc(linkText)}</button>`;
-        }
+        const gatedClass = inGate ? ' class="archive-link archive-link--gated" data-gated="1"' : ' class="archive-link"';
+        out += `<button${gatedClass} data-archive-id="${archiveId}" data-link-url="${esc(linkUrl)}">${esc(linkText)}</button>`;
         i += linkMatch[0].length;
         continue;
       }
@@ -404,6 +426,9 @@ function renderArchiveMarkdown(markdown, archiveId) {
       // Italic: _text_
       const italMatch = text.slice(i).match(/^_([^_]+)_/);
       if (italMatch) { out += `<em>${italMatch[1]}</em>`; i += italMatch[0].length; continue; }
+      // Superscript: ^text^ (Pandoc-style)
+      const supMatch = text.slice(i).match(/^\^([^^]+)\^/);
+      if (supMatch) { out += `<sup>${esc(supMatch[1])}</sup>`; i += supMatch[0].length; continue; }
       // Plain character.
       out += esc(text[i]);
       i++;
@@ -415,6 +440,9 @@ function renderArchiveMarkdown(markdown, archiveId) {
   // links inside it are rendered the same way (the is_gated flag comes from
   // the DB, not the markdown — the markdown gate marker is a HINT for the
   // owner, the DB is the source of truth).
+  // One tab = 8 non-breaking spaces, so indentation survives HTML's
+  // whitespace collapsing (bare \t / spaces render as a single space).
+  const TAB = '\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0';
   const lines = String(markdown ?? '').split('\n');
   let html = '';
   let inGate = false;
@@ -431,12 +459,14 @@ function renderArchiveMarkdown(markdown, archiveId) {
       inGate = false;
       continue;
     }
-    if (!trimmed) { html += ''; continue; }
+    if (!trimmed) { html += '<br>'; continue; }
     if (/^---+$/.test(trimmed)) { html += '<hr>'; continue; }
     if (/^##\s+/.test(trimmed)) { html += `<h3>${renderInline(trimmed.slice(3))}</h3>`; continue; }
     if (/^#\s+/.test(trimmed)) { html += `<h2>${renderInline(trimmed.slice(2))}</h2>`; continue; }
-    // Paragraph line.
-    html += `<p>${renderInline(trimmed)}</p>`;
+    // Paragraph: keep leading tabs/spaces as a visible indent (tab = 4 nbsp).
+    const indent = (line.match(/^[\t ]+/) || [''])[0]
+      .replace(/\t/g, TAB).replace(/ /g, '\u00A0');
+    html += `<p>${indent}${renderInline(trimmed)}</p>`;
   }
   // If the markdown ended inside a gate block, close it.
   if (inGate) html += '<div class="gate-badge">Exclusive</div></div>';
@@ -592,30 +622,35 @@ app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
   res.json({ state: 'granted', message: 'Welcome. You now have access to the base archive. Exclusive access will be granted by gqsa once your membership is verified.' });
 });
 
-// GET /api/archives/:id/resolve?link_id=N — the server-side link resolution
-// (the SECURITY CORE of B26.0). The browser holds only the link_id; the URL
-// is looked up here, and only handed out if every toggle check passes:
+// GET /api/archives/:id/resolve?link_url=... — the server-side link
+// resolution (the SECURITY CORE of B26.0). The markdown is the source of
+// truth: the URL comes from the archive's markdown body, and is only handed
+// out if every toggle check passes:
 //   (a) is the session a member? (session.archiveUser set + row exists)
 //   (b) is the base toggle ON?
-//   (c) if the link is gated (is_gated=1), is the exclusive toggle ON?
+//   (c) is the link inside a gate block? (the resolve endpoint checks by
+//       URL: the link is "gated" if it appears between [[gate:exclusive]]
+//       and [[/gate]] in the markdown)
 // Failures are 403 with the canonical message for that state — and the
 // message NEVER reveals which check failed (a "not a member" user gets the
 // same shape as a "base OFF" user).
 app.get('/api/archives/:id/resolve', (req, res) => {
   const archiveId = Number(req.params.id);
-  const linkId = Number(req.query.link_id);
+  const linkUrl = String(req.query.link_url || '');
   const archive = db.prepare('SELECT * FROM archives WHERE id = ?').get(archiveId);
   if (!archive) return res.status(404).json({ error: 'No such archive.' });
 
-  const link = db.prepare('SELECT * FROM archive_links WHERE id = ? AND archive_id = ?')
-    .get(linkId, archiveId);
-  if (!link) return res.status(404).json({ error: 'No such link.' });
+  // Verify the URL actually appears in this archive's markdown (a forged
+  // resolve call with a made-up URL gets 404).
+  if (!linkUrl || !archive.markdown_body || !archive.markdown_body.includes(linkUrl)) {
+    return res.status(404).json({ error: 'No such link.' });
+  }
 
   // (a) member? — B26.0r: look up by site_user_id (the row is anchored to
   //     the site account, not the self-typed platform username).
   // Admin bypass: the owner always resolves.
   if (isAdmin(req)) {
-    res.json({ url: link.url });
+    res.json({ url: linkUrl });
     return;
   }
   const siteUserId = req.session.userId || null;
@@ -630,12 +665,15 @@ app.get('/api/archives/:id/resolve', (req, res) => {
   if (!access.base_toggle) {
     return res.status(403).json({ state: 'revoked', message: ARCHIVE_MESSAGES.linkRevoked });
   }
-  // (c) gated link -> exclusive toggle ON?
-  if (link.is_gated && !access.exclusive_toggle) {
+
+  // (c) gated link (inside a [[gate:exclusive]] block in the markdown) ->
+  //     exclusive toggle ON?
+  const isGated = isLinkGatedInMarkdown(archive.markdown_body, linkUrl);
+  if (isGated && !access.exclusive_toggle) {
     return res.status(403).json({ state: 'awaiting', message: ARCHIVE_MESSAGES.awaiting });
   }
 
-  res.json({ url: link.url });
+  res.json({ url: linkUrl });
 });
 
 // PUT /api/admin/archives/:id/password — the owner sets / changes the
@@ -684,10 +722,6 @@ app.put('/api/admin/archives/:id/password', async (req, res) => {
 app.get('/api/admin/archives', (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
   const archives = db.prepare('SELECT id, slug, title, is_active, created_at, updated_at FROM archives ORDER BY id').all();
-  const linkCounts = {};
-  for (const row of db.prepare('SELECT archive_id, COUNT(*) AS n FROM archive_links GROUP BY archive_id').all()) {
-    linkCounts[row.archive_id] = row.n;
-  }
   res.json({
     archives: archives.map(a => ({
       id: a.id,
@@ -695,7 +729,6 @@ app.get('/api/admin/archives', (req, res) => {
       title: a.title,
       isActive: !!a.is_active,
       hasPassword: !!db.prepare('SELECT 1 FROM archives WHERE id = ? AND password_hash IS NOT NULL').get(a.id),
-      linkCount: linkCounts[a.id] || 0,
       createdAt: a.created_at,
       updatedAt: a.updated_at,
     })),
@@ -976,7 +1009,6 @@ app.get('/api/admin/archives/:id', (req, res) => {
   const id = Number(req.params.id);
   const a = db.prepare('SELECT * FROM archives WHERE id = ?').get(id);
   if (!a) return res.status(404).json({ error: 'No such archive.' });
-  const linkCount = db.prepare('SELECT COUNT(*) n FROM archive_links WHERE archive_id = ?').get(id).n;
   res.json({
     id: a.id,
     slug: a.slug,
@@ -984,7 +1016,6 @@ app.get('/api/admin/archives/:id', (req, res) => {
     markdownBody: a.markdown_body || '',
     isActive: !!a.is_active,
     hasPassword: !!a.password_hash,
-    linkCount,
     createdAt: a.created_at,
     updatedAt: a.updated_at,
   });
@@ -1793,7 +1824,12 @@ app.post('/login', loginRateLimiter, async (req, res) => {
     // Passwords match! Start a session for this user.
     req.session.userId = user.id;
     req.session.username = user.username;
-    
+
+    // Admins go straight to /admin — no intermediate "login successful" page.
+    if (process.env.ADMIN_USERNAME && user.username === process.env.ADMIN_USERNAME) {
+      return res.redirect('/admin');
+    }
+
     res.render('message', {
       title: 'Login Successful', heading: 'Login successful! 🎉',
       body: `Welcome back, ${user.username}!`, linkText: 'Go to Dashboard', linkHref: '/dashboard', tone: 'success',

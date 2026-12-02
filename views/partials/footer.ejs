@@ -3,13 +3,16 @@
     <a href="/">Home</a>
     <% if (typeof sessionUser !== 'undefined' && sessionUser) { %>
       <a href="/dashboard">Dashboard</a>
+      <% if (typeof isAdmin !== 'undefined' && isAdmin) { %>
+        <a href="/admin">Admin</a>
+      <% } %>
       <a href="/logout">Log out</a>
     <% } else { %>
       <a href="/login">Log in</a>
       <a href="/register">Register</a>
     <% } %>
   </div>
-  <p class="site-footer__tagline">gqsa · Comics &amp; Stories Without Limits</p>
+  <p class="site-footer__tagline">gqsa · Comics &amp; Stories Without Limits (Since 2020)</p>
 </footer>
 <style>
   .site-footer {
