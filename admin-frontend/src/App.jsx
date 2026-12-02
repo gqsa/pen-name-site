@@ -4,6 +4,7 @@ import StoryEditor from './StoryEditor.jsx'
 import ComicEditor from './ComicEditor.jsx'
 import MediaEditor from './MediaEditor.jsx'
 import ArchivePasswordPanel from './ArchivePasswordPanel.jsx' // B26.0 — the archive password panel
+import MembersPanel from './MembersPanel.jsx' // B26.1 — the members panel
 
 // B2.2 — the admin shell.
 //
@@ -131,6 +132,9 @@ export default function App() {
           button. The member door is /comic-archive (the public page). */}
       <div className="section-divider" aria-hidden="true"></div>
       <ArchivePasswordPanel csrfToken={state.csrfToken} />
+      {/* B26.1 — the members panel (add/remove users, flip access toggles). */}
+      <div className="section-divider" aria-hidden="true"></div>
+      <MembersPanel csrfToken={state.csrfToken} />
       {/* Page-bottom nav (moved 2026-10-01: it sat between the story and comic
           editors — the user wants it at the bottom of the page, centred). */}
       <p style={{ marginTop: '26px', textAlign: 'center' }}>

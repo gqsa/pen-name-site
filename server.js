@@ -247,6 +247,18 @@ db.exec(`
   );
 `);
 
+// B26.1: the Members panel needs to show "extra emails" per user (the owner
+// matches a site account to their Ko-fi/Patreon/FanSky email — the platform
+// email is already on the member_access row, this is the SITE-side list).
+// users.extra_emails = comma-separated lowercase addresses, null = none.
+{
+  const b261UserCols = db.prepare('PRAGMA table_info(users)').all().map(r => r.name);
+  if (!b261UserCols.includes('extra_emails')) {
+    db.exec('ALTER TABLE users ADD COLUMN extra_emails TEXT');
+    console.log('[B26.1] added users.extra_emails column');
+  }
+}
+
 // B26.0: seed the default archive (slug 'main') if none exists yet. B26.2
 // (the archive editor) manages the title/body/links from here on; for B26.0
 // the owner pastes the links in and sets the password from the admin panel.
@@ -688,6 +700,269 @@ app.get('/api/admin/archives', (req, res) => {
       updatedAt: a.updated_at,
     })),
   });
+});
+
+// ============================================================
+// B26.1: ADMIN MEMBERS PANEL (add / remove users, flip access toggles)
+// ============================================================
+// The interim member panel (B10's full audience page builds on this later —
+// progress.md item 31). The owner needs, from ONE place:
+//   - the list of users (username, email, joined date) + their member_access
+//     row for the active archive (base / exclusive toggles, timestamps);
+//   - add a user manually (Ko-fi/Patreon/FanSky signups that never hit the
+//     site's /register) — that creates the users row AND a member_access row
+//     (base ON, exclusive OFF, like the password gate's first-time grant);
+//   - update a user's site email / extra emails;
+//   - flip the two toggles (flipping exclusive ON stamps
+//     last_exclusive_granted_at — b26.md's "Messages (3 states)" uses it to
+//     tell state 1 "awaiting" from state 2/3 "revoked"; flipping it OFF must
+//     NOT clear the stamp — that's the stale-detection history);
+//   - delete a user (the account row + their member_access rows go with it).
+//
+// Every route is admin-gated (isAdmin first) and the state-changing ones
+// (POST/PUT/DELETE) pass the global X-CSRF-Token middleware like all the
+// other admin JSON routes. readJsonBody is the house pattern (no
+// express.json — see its definition below).
+
+// GET /api/admin/members — the member list.
+// users LEFT JOINed onto their member_access row for the ACTIVE archive
+// (the panel manages the one archive the site serves — /comic-archive).
+// A user without an access row still appears (access: null) so the owner can
+// grant access by flipping their toggles (the first flip creates the row).
+// Passwords are NEVER returned (only username/email/joined/toggles).
+app.get('/api/admin/members', (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const archive = getActiveArchive();
+  const archiveId = archive ? archive.id : null;
+  const rows = db.prepare(`
+    SELECT u.id, u.username, u.email, u.member_since,
+           ma.id AS access_id, ma.base_toggle, ma.exclusive_toggle,
+           ma.last_exclusive_granted_at, ma.granted_at, ma.platform_email
+    FROM users u
+    LEFT JOIN member_access ma
+      ON ma.site_user_id = u.id AND ma.archive_id = ?
+    ORDER BY u.username COLLATE NOCASE
+  `).all(archiveId || -1);
+  res.json({
+    archiveId,
+    members: rows.map(r => ({
+      id: r.id,
+      username: r.username,
+      email: r.email || null,
+      memberSince: r.member_since || null,
+      access: r.access_id ? {
+        id: r.access_id,
+        base: !!r.base_toggle,
+        exclusive: !!r.exclusive_toggle,
+        lastExclusiveGrantedAt: r.last_exclusive_granted_at || null,
+        grantedAt: r.granted_at || null,
+        platformEmail: r.platform_email || null,
+      } : null,
+    })),
+  });
+});
+
+// POST /api/admin/members — add a user manually.
+// Body: { username, email } (both required). Creates the users row (no
+// password — manual accounts have no site login; the owner's purpose is
+// matching a platform member to an access row) + a member_access row for the
+// active archive (base ON, exclusive OFF — the same defaults the password
+// gate gives a first-time member, b26.md §"The gate model").
+app.post('/api/admin/members', async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  let body;
+  try { body = await readJsonBody(req); } catch (e) { return res.status(400).json({ error: 'Invalid JSON body.' }); }
+  const username = String(body?.username ?? '').trim();
+  const email = String(body?.email ?? '').trim().toLowerCase();
+  if (!username) return res.status(400).json({ error: 'Username is required.' });
+  if (!email) return res.status(400).json({ error: 'Email is required.' });
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'That email does not look valid.' });
+
+  const existing = db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(username);
+  if (existing) return res.status(409).json({ error: 'A user with that username already exists.' });
+
+  const archive = getActiveArchive();
+  if (!archive) return res.status(404).json({ error: 'No active archive.' });
+
+  const now = Date.now();
+  try {
+    // No password — a manually added account has no site login. The
+    // NOT NULL column gets a sentinel hash (an unguessable bcrypt of a
+    // random secret) so nobody can ever log in as them.
+    const sentinel = bcrypt.hashSync(randomBytes(32).toString('hex'), BCRYPT_COST);
+    const info = db.prepare('INSERT INTO users (username, password, email) VALUES (?,?,?)')
+      .run(username, sentinel, email);
+    const userId = Number(info.lastInsertRowid);
+    db.prepare(`
+      INSERT INTO member_access (user_id, site_user_id, site_email, archive_id, base_toggle, exclusive_toggle, granted_at)
+      VALUES (?,?,?,?,1,0,?)
+    `).run(username, userId, email, archive.id, now);
+    const member = db.prepare('SELECT id, username, email, member_since FROM users WHERE id = ?').get(userId);
+    const access = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?').get(userId, archive.id);
+    res.json({
+      success: true,
+      member: {
+        id: member.id,
+        username: member.username,
+        email: member.email,
+        memberSince: member.member_since || null,
+        access: {
+          id: access.id,
+          base: !!access.base_toggle,
+          exclusive: !!access.exclusive_toggle,
+          lastExclusiveGrantedAt: access.last_exclusive_granted_at || null,
+          grantedAt: access.granted_at || null,
+          platformEmail: access.platform_email || null,
+        },
+      },
+    });
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e.message))) return res.status(409).json({ error: 'That username or email already exists.' });
+    throw e;
+  }
+});
+
+// PUT /api/admin/members/:id — update the user's site email + extra emails.
+// Body: { email?, extra_emails? } — either field may be absent (no change).
+// extra_emails is an ARRAY of addresses (the owner's platform-email list for
+// this member); the server lowercases + de-dupes + stores it comma-separated.
+app.put('/api/admin/members/:id', async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const userId = Number(req.params.id);
+  const user = db.prepare('SELECT id, username, email FROM users WHERE id = ?').get(userId);
+  if (!user) return res.status(404).json({ error: 'No such user.' });
+
+  let body;
+  try { body = await readJsonBody(req); } catch (e) { return res.status(400).json({ error: 'Invalid JSON body.' }); }
+
+  let email = user.email;
+  if (body?.email !== undefined) {
+    email = String(body.email).trim().toLowerCase() || null;
+    if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: 'That email does not look valid.' });
+  }
+  let extraEmails = db.prepare('SELECT extra_emails FROM users WHERE id = ?').get(userId)?.extra_emails || null;
+  if (body?.extra_emails !== undefined) {
+    if (body.extra_emails === null) {
+      extraEmails = null;
+    } else if (Array.isArray(body.extra_emails)) {
+      const seen = new Set();
+      const list = [];
+      for (const raw of body.extra_emails) {
+        const addr = String(raw ?? '').trim().toLowerCase();
+        if (!addr) continue;
+        if (!EMAIL_RE.test(addr)) return res.status(400).json({ error: `Extra email not valid: ${addr}` });
+        if (!seen.has(addr)) { seen.add(addr); list.push(addr); }
+      }
+      extraEmails = list.length ? list.join(',') : null;
+    } else {
+      return res.status(400).json({ error: 'extra_emails must be an array (or null to clear).' });
+    }
+  }
+
+  db.prepare('UPDATE users SET email = ?, extra_emails = ? WHERE id = ?').run(email, extraEmails, userId);
+  // Keep the member_access row's site_email in sync (the archive page + the
+  // owner's matching workflow both read it).
+  if (email !== null) {
+    db.prepare('UPDATE member_access SET site_email = ? WHERE site_user_id = ?').run(email, userId);
+  }
+  res.json({
+    success: true,
+    member: {
+      id: user.id,
+      username: user.username,
+      email,
+      extraEmails: extraEmails ? extraEmails.split(',') : [],
+    },
+  });
+});
+
+// PUT /api/admin/members/:id/toggles — flip base / exclusive for a member.
+// Body: { base?, exclusive? } (each a boolean; absent = no change).
+// Semantics (b26.md §"Messages (3 states)"):
+//   - exclusive ON  -> last_exclusive_granted_at = Date.now() (the stamp the
+//     message logic uses to tell "awaiting" from "revoked" + B26.4's stale
+//     detection reads it).
+//   - exclusive OFF -> the stamp is KEPT (the history of when access was
+//     last granted is what makes the "revoked" message true).
+//   - base ON/OFF   -> plain flip.
+// If the user has no member_access row yet, the first flip CREATES it
+// (granted_at stamped, the other toggle defaulting OFF).
+app.put('/api/admin/members/:id/toggles', async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const userId = Number(req.params.id);
+  const user = db.prepare('SELECT id, username, email FROM users WHERE id = ?').get(userId);
+  if (!user) return res.status(404).json({ error: 'No such user.' });
+  const archive = getActiveArchive();
+  if (!archive) return res.status(404).json({ error: 'No active archive.' });
+
+  let body;
+  try { body = await readJsonBody(req); } catch (e) { return res.status(400).json({ error: 'Invalid JSON body.' }); }
+  if (body?.base === undefined && body?.exclusive === undefined) {
+    return res.status(400).json({ error: 'Provide "base" and/or "exclusive" (booleans).' });
+  }
+  const base = body.base === undefined ? undefined : (body.base ? 1 : 0);
+  const exclusive = body.exclusive === undefined ? undefined : (body.exclusive ? 1 : 0);
+  if (base !== undefined && (base !== 0 && base !== 1)) return res.status(400).json({ error: '"base" must be a boolean.' });
+
+  const now = Date.now();
+  let access = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?').get(userId, archive.id);
+  if (!access) {
+    if (base === undefined && exclusive === undefined) return res.status(400).json({ error: 'Nothing to update.' });
+    const info = db.prepare(`
+      INSERT INTO member_access (user_id, site_user_id, site_email, archive_id, base_toggle, exclusive_toggle, last_exclusive_granted_at, granted_at)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(
+      user.username, userId, user.email || null, archive.id,
+      base === undefined ? 1 : base,
+      exclusive === undefined ? 0 : exclusive,
+      exclusive === 1 ? now : null,
+      now,
+    );
+    access = db.prepare('SELECT * FROM member_access WHERE id = ?').get(Number(info.lastInsertRowid));
+  } else {
+    const sets = [];
+    const params = [];
+    if (base !== undefined) { sets.push('base_toggle = ?'); params.push(base); }
+    if (exclusive !== undefined) {
+      sets.push('exclusive_toggle = ?'); params.push(exclusive);
+      if (exclusive === 1) { sets.push('last_exclusive_granted_at = ?'); params.push(now); }
+      // OFF: no stamp write — the last grant (or null) stays as history.
+    }
+    if (sets.length) {
+      params.push(access.id);
+      db.prepare(`UPDATE member_access SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+      access = db.prepare('SELECT * FROM member_access WHERE id = ?').get(access.id);
+    }
+  }
+
+  res.json({
+    success: true,
+    access: {
+      id: access.id,
+      base: !!access.base_toggle,
+      exclusive: !!access.exclusive_toggle,
+      lastExclusiveGrantedAt: access.last_exclusive_granted_at || null,
+      grantedAt: access.granted_at || null,
+      platformEmail: access.platform_email || null,
+    },
+  });
+});
+
+// DELETE /api/admin/members/:id — delete the account + their access rows.
+// This is the "remove from the list" action for a manually-added member (or
+// a site account the owner wants gone). member_access.site_user_id is
+// ON DELETE SET NULL, so the access rows survive but anchor to nobody —
+// they can no longer match a session (resolve looks up by site_user_id),
+// but the spec says the ROWS go too: delete them explicitly first, then
+// the users row.
+app.delete('/api/admin/members/:id', (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const userId = Number(req.params.id);
+  const user = db.prepare('SELECT id, username FROM users WHERE id = ?').get(userId);
+  if (!user) return res.status(404).json({ error: 'No such user.' });
+  db.prepare('DELETE FROM member_access WHERE site_user_id = ?').run(userId);
+  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  res.json({ success: true });
 });
 
 // A2: recurring membership — new columns on users + two new tables.
