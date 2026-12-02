@@ -260,6 +260,24 @@ db.exec(`
   }
 }
 
+// B26.0r: the gate now requires a site login. member_access gains two
+// columns that tie the row to a real site account + the owner's ability
+// to verify the platform email separately from the site email.
+{
+  const maCols = db.prepare('PRAGMA table_info(member_access)').all().map(r => r.name);
+  const B26R_COLUMNS = [
+    ['site_user_id', 'INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['site_email', 'TEXT'],
+    ['platform_email', 'TEXT'],
+  ];
+  for (const [col, ddl] of B26R_COLUMNS) {
+    if (!maCols.includes(col)) {
+      db.exec(`ALTER TABLE member_access ADD COLUMN ${col} ${ddl}`);
+      console.log(`[B26.0r] added member_access.${col} column`);
+    }
+  }
+}
+
 // The one and only archive in B26.0 (the schema supports more; the routes
 // stay :id so B26.2+ can list several).
 function getActiveArchive() {
@@ -427,15 +445,30 @@ app.get('/comic-archive', (req, res) => {
     });
   }
 
-  // Sanitize the session identity: a fresh visitor has NO archiveUser (it is
-  // undefined), and node:sqlite refuses to bind undefined — so coerce to a
-  // string. An empty string matches no row (user_id is a non-empty username),
-  // which is exactly the "prompt" state we want for a first-time visitor.
-  const userId = typeof req.session.archiveUser === 'string' ? req.session.archiveUser : '';
-  const access = userId ? db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
-    .get(userId, archive.id) : undefined;
+  // B26.0r: the gate now requires a SITE login. A visitor who is not logged
+  // in sees a login-first screen (no password form).
+  const siteUserId = req.session.userId || null;
+  if (!siteUserId) {
+    return res.render('archive', {
+      title: archive.title,
+      archive,
+      state: 'login-required',
+      messages: ARCHIVE_MESSAGES,
+      bodyHtml: '',
+      sessionUser: null,
+      siteEmail: null,
+    });
+  }
 
-  // State: 'prompt' (no row yet) | 'granted' (row, base ON) | 'revoked' (row, base OFF)
+  const siteUser = db.prepare('SELECT username, email FROM users WHERE id = ?').get(siteUserId);
+  const siteEmail = siteUser?.email || null;
+
+  // Look up member_access by the SITE user id (the row is anchored to the
+  // site account, not the self-typed platform username).
+  const access = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')
+    .get(siteUserId, archive.id);
+
+  // State: 'prompt' (logged in, no row yet) | 'granted' (row, base ON) | 'revoked' (row, base OFF)
   let state = 'prompt';
   if (access) state = access.base_toggle ? 'granted' : 'revoked';
 
@@ -444,13 +477,9 @@ app.get('/comic-archive', (req, res) => {
     archive,
     state,
     messages: ARCHIVE_MESSAGES,
-    // The rendered body (buttons, no URLs) — precomputed server-side by
-    // renderArchiveMarkdown (above). The HTML contains ZERO link URLs.
     bodyHtml: renderArchiveMarkdown(archive.markdown_body, archive.id),
-    // The member's own identity (for the "you are signed in as" line in the
-    // granted state — helps the owner confirm the username matches the
-    // platform when they flip the exclusive toggle in B26.1).
-    sessionUser: req.session.archiveUser || null,
+    sessionUser: siteUser?.username || null,
+    siteEmail,
   });
 });
 
@@ -477,9 +506,22 @@ app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
     return res.status(403).json({ state: 'denied', message: 'The archive password has not been set by gqsa yet. Please try again later, or say hi to gqsa in your membership platform DMs.' });
   }
 
-  const userId = String(req.body?.user_id ?? '').trim().toLowerCase();
+  // B26.0r: a SITE login is required. The visitor must be logged in to the
+  // site before they can enter the archive. The platform username + email
+  // are self-identified fields the visitor fills in (the owner verifies
+  // them later in the Members panel).
+  const siteUserId = req.session.userId;
+  if (!siteUserId) {
+    return res.status(403).json({ state: 'login-required', message: 'Please log in to your site account first, then enter the archive password.' });
+  }
+
+  const siteUser = db.prepare('SELECT username, email FROM users WHERE id = ?').get(siteUserId);
+  const siteEmail = siteUser?.email || null;
+
+  const platformUsername = String(req.body?.platform_username ?? '').trim().toLowerCase();
+  const platformEmail = String(req.body?.platform_email ?? '').trim().toLowerCase();
   const password = String(req.body?.password ?? '');
-  if (!userId || !password) {
+  if (!platformUsername || !password) {
     return res.status(400).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
   }
 
@@ -489,34 +531,32 @@ app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
   } catch { /* malformed hash -> treat as wrong */ }
 
   if (!passwordOk) {
-    // Deliberately indistinguishable from the "already a member" denial.
     return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
   }
 
-  const existing = db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
-    .get(userId, archive.id);
+  const existing = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')
+    .get(siteUserId, archive.id);
 
   if (existing) {
     if (!existing.base_toggle) {
-      // CANCELLED / REVOKED — the password is first-time only. DENY.
       return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
     }
-    // Already granted (base ON) — idempotent re-entry.
-    req.session.archiveUser = userId;
+    // Already granted — idempotent re-entry (update platform fields if changed).
+    db.prepare('UPDATE member_access SET user_id = ?, platform_email = ? WHERE id = ?')
+      .run(platformUsername, platformEmail || null, existing.id);
+    req.session.archiveUser = platformUsername;
     return res.json({ state: 'granted', message: 'You are in.' });
   }
 
-  // FIRST-TIME member: create the access row (base ON, exclusive OFF).
+  // FIRST-TIME member: create the access row anchored to the site account.
   const now = Date.now();
   try {
-    db.prepare('INSERT INTO member_access (user_id, archive_id, base_toggle, exclusive_toggle, granted_at) VALUES (?,?,1,0,?)')
-      .run(userId, archive.id, now);
+    db.prepare('INSERT INTO member_access (user_id, site_user_id, site_email, platform_email, archive_id, base_toggle, exclusive_toggle, granted_at) VALUES (?,?,?,?,?,?,0,?)')
+      .run(platformUsername, siteUserId, siteEmail, platformEmail || null, archive.id, 1, now);
   } catch (e) {
-    // UNIQUE(user_id) race: a concurrent first-entry for the same identity —
-    // fall through to the same idempotent reply as the "already granted" case.
     if (!/UNIQUE/i.test(String(e.message))) throw e;
   }
-  req.session.archiveUser = userId;
+  req.session.archiveUser = platformUsername;
   res.json({ state: 'granted', message: 'Welcome. You now have access to the base archive. Exclusive access will be granted by gqsa once your membership is verified.' });
 });
 
@@ -539,11 +579,13 @@ app.get('/api/archives/:id/resolve', (req, res) => {
     .get(linkId, archiveId);
   if (!link) return res.status(404).json({ error: 'No such link.' });
 
-  // (a) member? — sanitize the session identity (a fresh visitor has
-  //     archiveUser = undefined; node:sqlite can't bind that).
-  const userId = typeof req.session.archiveUser === 'string' ? req.session.archiveUser : '';
-  const access = userId ? db.prepare('SELECT * FROM member_access WHERE user_id = ? AND archive_id = ?')
-    .get(userId, archiveId) : undefined;
+  // (a) member? — B26.0r: look up by site_user_id (the row is anchored to
+  //     the site account, not the self-typed platform username).
+  const siteUserId = req.session.userId || null;
+  const access = siteUserId
+    ? db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')
+        .get(siteUserId, archiveId)
+    : undefined;
   if (!access) {
     return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
   }
