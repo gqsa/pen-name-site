@@ -367,16 +367,16 @@ function renderArchiveMarkdown(markdown, archiveId) {
     let out = '';
     let i = 0;
     while (i < text.length) {
-      // Image: ![alt](url)
-      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)\s]+)\)/);
+      // Image: ![alt](url) — allow parentheses in the URL (e.g. thumbnail(8).jpeg)
+      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
       if (imgMatch) {
         const [, alt, url] = imgMatch;
-        out += `<img src="${esc(url)}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
+        out += `<img src="${url}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
         i += imgMatch[0].length;
         continue;
       }
-      // Link: [text](url) — resolve against archive_links.
-      const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)\s]+)\)/);
+      // Link: [text](url) — allow parentheses in the URL
+      const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)]+)\)/);
       if (linkMatch) {
         const [, linkText, linkUrl] = linkMatch;
         // Look up the link in archive_links by (archive_id, url). The URL is

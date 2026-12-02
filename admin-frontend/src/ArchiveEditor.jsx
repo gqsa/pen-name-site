@@ -11,15 +11,12 @@ import renderArchiveMarkdown from './archiveParser.js'
 //
 // Smart paste:
 //   • Pasted text containing bare URLs → auto-wrapped in [link text](url)
-//     with an empty link-text slot for the owner to fill in.
-//   • Pasted / dropped images → uploaded to the server, then inserted as
-//     ![alt](/uploads/...) markdown so the preview renders immediately.
+//   • Pasted / dropped images → uploaded, then inserted as ![alt](/uploads/...)
+//   • Rich text paste (Google Docs pills, etc.) → extracts <a href> from HTML
 //
 // Orphan cleanup:
-//   • When a `![alt](/uploads/...)` image is removed from the markdown,
-//     the server-side file is queued for deletion after a 60-second grace
-//     period (enough for Ctrl+Z / undo). If the image reappears in the
-//     markdown within the grace window, the deletion is cancelled.
+//   • When a ![alt](/uploads/...) image is removed from the markdown,
+//     the server-side file is deleted after a 60-second grace period.
 
 export default function ArchiveEditor({ csrfToken }) {
   const [archive, setArchive] = useState(null)
@@ -35,8 +32,6 @@ export default function ArchiveEditor({ csrfToken }) {
   const previewRef = useRef(null)
 
   // Orphaned image tracking: Map<url, timeoutId>
-  // When an image URL disappears from the markdown, we schedule its deletion.
-  // If it reappears before the timeout, we cancel the deletion.
   const orphanTimers = useRef(new Map())
   const currentImageUrls = useRef(new Set())
 
@@ -51,32 +46,26 @@ export default function ArchiveEditor({ csrfToken }) {
     return urls
   }
 
-  // ── orphan tracking: diff current vs previous image URLs ──
+  // ── orphan tracking ──
   const trackOrphans = useCallback((newMd) => {
     const newUrls = extractImageUrls(newMd)
     const prevUrls = currentImageUrls.current
 
-    // Images that were present but are now gone → schedule deletion.
     for (const url of prevUrls) {
-      if (!newUrls.has(url)) {
-        // Already scheduled? Don't double-schedule.
-        if (!orphanTimers.current.has(url)) {
-          const timer = setTimeout(async () => {
-            orphanTimers.current.delete(url)
-            // Only delete if still absent (the owner may have re-pasted it).
-            try {
-              await fetch(`/api/admin/archive-images/delete?path=${encodeURIComponent(url)}`, {
-                method: 'DELETE',
-                headers: { 'X-CSRF-Token': csrfToken },
-              })
-            } catch { /* best-effort cleanup */ }
-          }, 60_000) // 60-second grace period for undo
-          orphanTimers.current.set(url, timer)
-        }
+      if (!newUrls.has(url) && !orphanTimers.current.has(url)) {
+        const timer = setTimeout(async () => {
+          orphanTimers.current.delete(url)
+          try {
+            await fetch(`/api/admin/archive-images/delete?path=${encodeURIComponent(url)}`, {
+              method: 'DELETE',
+              headers: { 'X-CSRF-Token': csrfToken },
+            })
+          } catch { /* best-effort */ }
+        }, 60_000)
+        orphanTimers.current.set(url, timer)
       }
     }
 
-    // Images that are back → cancel their pending deletion.
     for (const url of newUrls) {
       const timer = orphanTimers.current.get(url)
       if (timer) {
@@ -114,7 +103,6 @@ export default function ArchiveEditor({ csrfToken }) {
 
   useEffect(() => { load() }, [load])
 
-  // Cleanup orphan timers on unmount.
   useEffect(() => {
     return () => {
       for (const timer of orphanTimers.current.values()) clearTimeout(timer)
@@ -151,99 +139,52 @@ export default function ArchiveEditor({ csrfToken }) {
     setMarkdown(archive.markdownBody)
     setDirty(false)
     currentImageUrls.current = extractImageUrls(archive.markdownBody || '')
-    // Cancel all pending orphan deletions (the images are back).
-    for (const [url, timer] of orphanTimers.current) {
+    for (const [, timer] of orphanTimers.current) {
       clearTimeout(timer)
-      orphanTimers.current.delete(url)
     }
+    orphanTimers.current.clear()
+    // Force the textarea to re-render with the new value.
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current
+      if (ta) {
+        ta.value = archive.markdownBody || ''
+        ta.focus()
+      }
+    })
     setError(null)
   }, [archive])
 
-  // ── insert text at cursor position ──
-  const insertAtCursor = useCallback((text) => {
-    const ta = textareaRef.current
-    if (!ta) {
-      setMarkdown(prev => prev + text)
-      return
-    }
-    const start = ta.selectionStart
-    const end = ta.selectionEnd
-    const before = ta.value.slice(0, start)
-    const after = ta.value.slice(end)
-    const next = before + text + after
-    setMarkdown(next)
-    setDirty(true)
-    trackOrphans(next)
-    // Restore focus + cursor after React re-renders.
-    requestAnimationFrame(() => {
-      ta.focus()
-      ta.selectionStart = ta.selectionEnd = start + text.length
-    })
-  }, [trackOrphans])
-
-  // ── smart paste: linkify bare URLs ──
-  const handlePaste = useCallback((e) => {
-    e.preventDefault()
-    const text = e.clipboardData?.getData('text/plain') || ''
-    if (!text) return
-
-    // Check for images in the clipboard (pasted screenshot, etc.)
-    const items = e.clipboardData?.items || []
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile()
-        if (file) {
-          uploadAndInsertImage(file)
-          return
-        }
-      }
-    }
-
-    // Linkify bare URLs → [link text](url)
-    const linkified = linkifyUrls(text)
-    insertAtCursor(linkified)
-  }, [insertAtCursor])
-
-  // ── drag & drop images ──
-  const handleDrop = useCallback((e) => {
-    e.preventDefault()
-    const files = Array.from(e.dataTransfer?.files || []).filter(f => f.type.startsWith('image/'))
-    for (const file of files) {
-      uploadAndInsertImage(file)
-    }
-    // Also handle dropped text with URLs.
-    const text = e.dataTransfer?.getData('text/plain') || ''
-    if (text) {
-      const linkified = linkifyUrls(text)
-      if (linkified !== text) insertAtCursor(linkified)
-    }
-  }, [insertAtCursor])
-
-  const handleDragOver = useCallback((e) => {
-    e.preventDefault()
-  }, [])
-
   // ── linkify: wrap bare URLs in [link text](url) ──
   const linkifyUrls = (text) => {
-    // Match bare URLs (http:// or https://) that are NOT already inside
-    // a [text](url) markdown link.
     const urlPattern = /(?<!\()\b(https?:\/\/[^\s<>"')\]]+)/g
     let result = ''
     let lastIdx = 0
     let match
-
     while ((match = urlPattern.exec(text)) !== null) {
       const url = match[1]
       const charBefore = text[match.index - 1]
-      if (charBefore === '(') {
-        continue
-      }
+      if (charBefore === '(') continue
       result += text.slice(lastIdx, match.index)
       result += `[link text](${url})`
       lastIdx = match.index + url.length
     }
     result += text.slice(lastIdx)
     return result
+  }
+
+  // ── extract links from rich text HTML (Google Docs pills, etc.) ──
+  const extractLinksFromHtml = (html) => {
+    const results = []
+    const aTagPattern = /<a[^>]+href=["']([^"']+)["'][^>]*>([^<]*)<\/a>/gi
+    let m
+    while ((m = aTagPattern.exec(html)) !== null) {
+      const url = m[1]
+      const text = m[2].trim()
+      if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+        results.push(text ? `[${text}](${url})` : `[link text](${url})`)
+      }
+    }
+    return results
   }
 
   // ── upload an image file and insert markdown ──
@@ -263,17 +204,98 @@ export default function ArchiveEditor({ csrfToken }) {
       if (!res.ok) throw new Error(data.error || `upload answered ${res.status}`)
 
       const alt = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ')
-      const md = `![${alt}](${data.file_path})`
+      const md = `\n![${alt}](${data.file_path})\n`
       insertAtCursor(md)
       setStatus({ ok: true, text: `Image inserted: ${file.name}` })
       setTimeout(() => setStatus(null), 3000)
     } catch (err) {
       setError(err.message)
     }
-  }, [csrfToken, insertAtCursor])
+  }, [csrfToken])
+
+  // ── insert text at cursor position ──
+  const insertAtCursor = useCallback((text) => {
+    const ta = textareaRef.current
+    if (!ta) {
+      setMarkdown(prev => {
+        const next = prev + text
+        setDirty(true)
+        trackOrphans(next)
+        return next
+      })
+      return
+    }
+    const start = ta.selectionStart
+    const end = ta.selectionEnd
+    const before = ta.value.slice(0, start)
+    const after = ta.value.slice(end)
+    const next = before + text + after
+    setMarkdown(next)
+    setDirty(true)
+    trackOrphans(next)
+    requestAnimationFrame(() => {
+      ta.focus()
+      ta.selectionStart = ta.selectionEnd = start + text.length
+    })
+  }, [trackOrphans])
+
+  // ── smart paste handler ──
+  const handlePaste = useCallback((e) => {
+    e.preventDefault()
+    const clipboardData = e.clipboardData
+
+    // 1. Check for images in the clipboard.
+    const items = clipboardData.items || []
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) {
+          uploadAndInsertImage(file)
+          return
+        }
+      }
+    }
+
+    // 2. Try to extract links from rich text HTML (Google Docs pills, etc.).
+    const html = clipboardData.getData('text/html') || ''
+    if (html) {
+      const links = extractLinksFromHtml(html)
+      if (links.length > 0) {
+        insertAtCursor(links.join('\n') + '\n')
+        return
+      }
+    }
+
+    // 3. Plain text: linkify bare URLs.
+    const text = clipboardData.getData('text/plain') || ''
+    if (!text) return
+    const linkified = linkifyUrls(text)
+    insertAtCursor(linkified)
+  }, [insertAtCursor, uploadAndInsertImage])
+
+  // ── drag & drop ──
+  const handleDrop = useCallback((e) => {
+    e.preventDefault()
+    const files = Array.from(e.dataTransfer?.files || []).filter(f => f.type.startsWith('image/'))
+    for (const file of files) {
+      uploadAndInsertImage(file)
+    }
+    const text = e.dataTransfer?.getData('text/plain') || ''
+    if (text) {
+      const linkified = linkifyUrls(text)
+      if (linkified !== text) insertAtCursor(linkified)
+    }
+  }, [insertAtCursor, uploadAndInsertImage])
+
+  const handleDragOver = useCallback((e) => {
+    e.preventDefault()
+  }, [])
 
   // ── render ──
   const loading = archive === null && !error
+
+  // Key the textarea so it fully re-renders when the archive changes.
+  const textareaKey = `${archive?.id}-${archive?.updatedAt || 0}`
 
   if (loading) {
     return (
@@ -300,9 +322,8 @@ export default function ArchiveEditor({ csrfToken }) {
     <ResizableSection storageKey="archiveEditor" title="Archive" initialHeight={600} minHeight={400}>
       <h2>Archive editor</h2>
       <p className="muted">
-        Edit the archive's title and markdown. Paste URLs to auto-linkify them,
-        or paste / drop images to upload and insert them. The preview on the right
-        renders with the same parser as the public page.
+        Edit the archive's title and markdown. Paste URLs or Google Docs links to auto-linkify them,
+        or paste / drop images to upload and insert them. Ctrl+Z works for all edits including pastes.
         <a href="/comic-archive" target="_blank" rel="noopener" style={{ marginLeft: '8px' }}>Open /comic-archive</a>
       </p>
 
@@ -318,11 +339,12 @@ export default function ArchiveEditor({ csrfToken }) {
           />
 
           <label style={{ fontWeight: 600, display: 'block', marginBottom: '4px' }}>
-            Markdown <span className="muted" style={{ fontWeight: 400, fontSize: '0.85em' }}>(paste URLs to linkify · paste/drop images to upload)</span>
+            Markdown <span className="muted" style={{ fontWeight: 400, fontSize: '0.85em' }}>(paste links / drop images · Ctrl+Z works)</span>
           </label>
           <textarea
+            key={textareaKey}
             ref={textareaRef}
-            value={markdown}
+            defaultValue={markdown}
             onChange={e => {
               setMarkdown(e.target.value)
               setDirty(true)
@@ -382,9 +404,9 @@ export default function ArchiveEditor({ csrfToken }) {
           <code>[[gate:exclusive]]</code> … <code>[[/gate]]</code>
         </p>
         <p style={{ marginTop: '6px', fontSize: '0.85em' }} className="muted">
-          <strong>Smart paste:</strong> Paste a bare URL → it becomes <code>[link text](url)</code> — just type the link text.
-          Paste or drop an image → it uploads and inserts <code>![alt](/uploads/…)</code> — rendered in the preview immediately.
-          Remove an image from the markdown → the file is deleted after 60 s (undo with Ctrl+Z within that window).
+          <strong>Smart paste:</strong> Paste a URL → <code>[link text](url)</code>. Paste a Google Docs link → captures the title + URL.
+          Paste or drop an image → uploads and inserts <code>![alt](/uploads/…)</code>.
+          Remove an image → file deleted after 60 s (undo with Ctrl+Z within that window).
         </p>
       </div>
     </ResizableSection>

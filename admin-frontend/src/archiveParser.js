@@ -38,26 +38,30 @@ export default function renderArchiveMarkdown(markdown, linkRegistry) {
     let out = '';
     let i = 0;
     while (i < text.length) {
-      // Image: ![alt](url)
-      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)\s]+)\)/);
+      // Image: ![alt](url) — allow parentheses in the URL (e.g. thumbnail(8).jpeg)
+      const imgMatch = text.slice(i).match(/^!\[([^\]]*)\]\(([^)]+)\)/);
       if (imgMatch) {
         const [, alt, url] = imgMatch;
-        out += `<img src="${esc(url)}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
+        out += `<img src="${url}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:12px 0;">`;
         i += imgMatch[0].length;
         continue;
       }
-      // Link: [text](url)
-      const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)\s]+)\)/);
+      // Link: [text](url) — allow parentheses in the URL
+      const linkMatch = text.slice(i).match(/^\[([^\]]+)\]\(([^)]+)\)/);
       if (linkMatch) {
         const [, linkText, linkUrl] = linkMatch;
         const linkRow = lookupLink(linkUrl);
         if (linkRow) {
+          // Registered link: render as a button (matches the public page).
           const gatedClass = linkRow.isGated
             ? ' class="archive-link archive-link--gated" data-gated="1"'
             : ' class="archive-link"';
           out += `<button${gatedClass} data-link-id="${linkRow.id}">${esc(linkText)}</button>`;
         } else {
-          out += `<a class="archive-link" href="${esc(linkUrl)}" target="_blank" rel="noopener">${esc(linkText)}</a>`;
+          // Unregistered link: render as a clickable anchor so the preview
+          // actually follows the link (the public page uses buttons because
+          // it has a resolve endpoint; the preview doesn't need that).
+          out += `<a class="archive-link" href="${linkUrl}" target="_blank" rel="noopener">${esc(linkText)}</a>`;
         }
         i += linkMatch[0].length;
         continue;

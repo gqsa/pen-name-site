@@ -16,7 +16,8 @@
       --line:#2c2c2c;
     }
     * { box-sizing: border-box; }
-    body { font-family: Arial, Helvetica, sans-serif; margin:0; background:var(--bg); color:var(--ink); line-height:1.55; }
+    body { font-family: Arial, Helvetica, sans-serif; margin:0; background:var(--bg); color:var(--ink); line-height:1.55; min-height:100vh; display:flex; flex-direction:column; }
+    main, .center, .wrap { flex:1; }
     a { color: var(--accent); text-decoration:none; }
     a:hover { text-decoration: underline; }
     .wrap { max-width: 460px; margin: 40px auto; padding: 0 16px; }
@@ -41,10 +42,7 @@
     .checklist { list-style:none; padding:0; }
     .checklist li { margin:8px 0; display:flex; align-items:center; gap:8px; }
     .checklist input[type=checkbox] { width:auto; margin:0; }
-    .site-brand { max-width:720px; margin:24px auto 0; padding:0 16px; display:flex; align-items:baseline; justify-content:center; gap:10px; }
-    .site-brand .name { font-size:1.3rem; font-weight:700; color:var(--accent); letter-spacing:.3px; }
-    .site-brand .tagline { color:var(--muted); font-size:.9rem; }
+
   </style>
 </head>
 <body>
-  <div class="site-brand"><span class="name">gqsa</span><span class="tagline">Comics &amp; Stories Without Limits</span></div>

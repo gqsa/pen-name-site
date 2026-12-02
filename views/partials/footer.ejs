@@ -1,4 +1,4 @@
-<div class="site-footer">
+<footer class="site-footer">
   <div class="site-footer__links">
     <a href="/">Home</a>
     <% if (typeof sessionUser !== 'undefined' && sessionUser) { %>
@@ -10,11 +10,11 @@
     <% } %>
   </div>
   <p class="site-footer__tagline">gqsa · Comics &amp; Stories Without Limits</p>
-</div>
+</footer>
 <style>
   .site-footer {
-    max-width: 720px; margin: 36px auto 24px; padding: 0 16px;
-    text-align: center;
+    width: 100%; padding: 24px 16px; text-align: center;
+    border-top: 1px solid var(--line); margin-top: auto;
   }
   .site-footer__links { display: flex; justify-content: center; gap: 16px; flex-wrap: wrap; }
   .site-footer__links a { color: var(--accent); font-size: 14px; }
