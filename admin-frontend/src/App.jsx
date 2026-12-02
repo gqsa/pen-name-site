@@ -4,6 +4,7 @@ import StoryEditor from './StoryEditor.jsx'
 import ComicEditor from './ComicEditor.jsx'
 import MediaEditor from './MediaEditor.jsx'
 import MembersPanel from './MembersPanel.jsx' // B26.0 + B26.1 — the Members section (archive password + member list)
+import ArchiveEditor from './ArchiveEditor.jsx' // B26.2 — the Archive editor (markdown + preview + Update)
 
 // B2.2 — the admin shell.
 //
@@ -130,6 +131,9 @@ export default function App() {
           the same minimise machinery as every other editor section. */}
       <div className="section-divider" aria-hidden="true"></div>
       <MembersPanel csrfToken={state.csrfToken} />
+      {/* B26.2 — the Archive editor (markdown + live preview + Update). */}
+      <div className="section-divider" aria-hidden="true"></div>
+      <ArchiveEditor csrfToken={state.csrfToken} />
       {/* Page-bottom nav (moved 2026-10-01: it sat between the story and comic
           editors — the user wants it at the bottom of the page, centred). */}
       <p style={{ marginTop: '26px', textAlign: 'center' }}>

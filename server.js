@@ -965,6 +965,63 @@ app.delete('/api/admin/members/:id', (req, res) => {
   res.json({ success: true });
 });
 
+// ============================================================
+// B26.2: ADMIN ARCHIVE EDITOR (edit markdown + title, live preview)
+// ============================================================
+
+// GET /api/admin/archives/:id — fetch one archive's editable fields.
+// Returns: id, slug, title, markdownBody, isActive, linkCount, createdAt, updatedAt.
+app.get('/api/admin/archives/:id', (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const id = Number(req.params.id);
+  const a = db.prepare('SELECT * FROM archives WHERE id = ?').get(id);
+  if (!a) return res.status(404).json({ error: 'No such archive.' });
+  const linkCount = db.prepare('SELECT COUNT(*) n FROM archive_links WHERE archive_id = ?').get(id).n;
+  res.json({
+    id: a.id,
+    slug: a.slug,
+    title: a.title,
+    markdownBody: a.markdown_body || '',
+    isActive: !!a.is_active,
+    hasPassword: !!a.password_hash,
+    linkCount,
+    createdAt: a.created_at,
+    updatedAt: a.updated_at,
+  });
+});
+
+// PUT /api/admin/archives/:id — save the archive's title + markdown body.
+// Accepts: { title?, markdownBody? }. At least one must be present.
+app.put('/api/admin/archives/:id', async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const id = Number(req.params.id);
+  const a = db.prepare('SELECT id FROM archives WHERE id = ?').get(id);
+  if (!a) return res.status(404).json({ error: 'No such archive.' });
+
+  let title = null;
+  let markdownBody = null;
+  try {
+    const body = await readJsonBody(req);
+    if (typeof body?.title === 'string' && body.title.trim()) title = body.title.trim();
+    if (typeof body?.markdownBody === 'string') markdownBody = body.markdownBody;
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  if (title === null && markdownBody === null) {
+    return res.status(400).json({ error: 'Provide "title" and/or "markdownBody".' });
+  }
+
+  const sets = [];
+  const params = [];
+  if (title !== null) { sets.push('title = ?'); params.push(title); }
+  if (markdownBody !== null) { sets.push('markdown_body = ?'); params.push(markdownBody); }
+  sets.push('updated_at = ?');
+  params.push(Date.now(), id);
+
+  db.prepare(`UPDATE archives SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  res.json({ success: true });
+});
+
 // A2: recurring membership — new columns on users + two new tables.
 //
 // Why four new user columns? The old model was a single bit: member=0/1.
