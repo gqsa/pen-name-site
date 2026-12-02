@@ -1289,6 +1289,64 @@ const B2X_ROWS = [
   }
   // Retire the old per-reader "learning progress" table (no longer used).
   db.exec('DROP TABLE IF EXISTS progress;');
+
+  // B26.0r (2026-12-02): refresh the roadmap to show ONLY what's left to do.
+  // Mark completed items done, add the B26 substep rows, and drop items that
+  // are superseded, absorbed, or deferred.
+  {
+    const markDone = (step) => db.prepare('UPDATE roadmap SET done = 1 WHERE step = ?').run(step);
+
+    // Completed (absorbed into Phase B round 2 or shipped):
+    for (const s of ['A4', 'B2.7', 'B2.8', 'B2.9', 'B4', 'B6', 'B11', 'B15', 'B16', 'B19', 'B20', 'C1']) markDone(s);
+
+    // Superseded / absorbed — drop from the tracker:
+    for (const s of ['B2.10', 'B9', 'B21', 'B25']) {
+      db.prepare('DELETE FROM roadmap WHERE step = ?').run(s);
+    }
+
+    // Add the B26 substep rows.
+    const b26Rows = [
+      ['B26.0', 'Gated Archive MVP (password gate, link resolve, 3-state denial)', 1],
+      ['B26.0r', 'Login-first rework (site login before password, platform username/email)', 1],
+      ['B26.1', 'Admin: Members panel (add/remove users, flip base + exclusive toggles)', 0],
+      ['B26.2', 'Admin: Archive editor (markdown textarea + live preview + Update)', 0],
+      ['B26.3', 'Admin toolbar: access-request flag + stats', 0],
+      ['B26.4', 'Stale detection: poll updated_at → refresh banner', 0],
+      ['B26.5', 'Edge cases + polish (empty archive, image rendering, gated visual)', 0],
+      ['B26.6', 'Webhook automation (Patreon / FanSky / Ko-fi toggle flips)', 0],
+    ];
+    const existing = new Set(
+      db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B26%'").all().map(r => r.step)
+    );
+    const missing = b26Rows.filter(([step]) => !existing.has(step));
+    if (missing.length) {
+      const maxOrder = db.prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 AS m FROM roadmap WHERE phase = 'B'").get().m;
+      const ins = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, ?, ?)');
+      let order = maxOrder;
+      for (const [step, label, done] of missing) {
+        ins.run('B', step, label, done, order++);
+      }
+      console.log(`[B26] added ${missing.length} roadmap rows`);
+    }
+
+    // Phase C rows (the remaining feature work):
+    const cRows = [
+      ['C2', 'Audio in works (theme song, per-section songs, audiobook mode)', 0],
+      ['C3', 'Video features (hover clip + bubble timing)', 0],
+    ];
+    const existingC = new Set(
+      db.prepare("SELECT step FROM roadmap WHERE phase = 'C'").all().map(r => r.step)
+    );
+    const missingC = cRows.filter(([step]) => !existingC.has(step));
+    if (missingC.length) {
+      const maxOrderC = db.prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 AS m FROM roadmap WHERE phase = 'C'").get().m;
+      const insC = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, ?, ?)');
+      let orderC = maxOrderC;
+      for (const [step, label, done] of missingC) {
+        insC.run('C', step, label, done, orderC++);
+      }
+    }
+  }
 }
 
 // Helper function to hash passwords — A1: now bcrypt, not SHA-256.
