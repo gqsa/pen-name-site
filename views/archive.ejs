@@ -1,7 +1,5 @@
 <%- include('partials/head', { title: (typeof title !== 'undefined' && title) ? title : 'The Archive' }) %>
 <style>
-  /* B26.0 — archive page (the gate). Reuses the site theme from head.ejs;
-     adds only the archive-specific pieces (buttons, gate blocks, prompts). */
   .archive-page { max-width: 720px; margin: 32px auto; padding: 0 16px; }
   .archive-page h1 { font-size: 1.7rem; margin: .2em 0 .4em; }
   .archive-page h2 { font-size: 1.25rem; margin: 1.4em 0 .5em; color: var(--accent); }
@@ -22,7 +20,6 @@
     font-size: 11px; font-weight: 700; letter-spacing: .4px;
     background: var(--accent); color: #fff; border-radius: 4px;
   }
-  .archive-link--unregistered { opacity: .5; cursor: not-allowed; }
   .gate-block {
     border: 1px solid var(--accent); border-radius: 10px;
     padding: 14px 16px; margin: 18px 0; background: var(--accent-soft);
@@ -38,17 +35,20 @@
   .archive-banner--login { border-color: var(--accent); background: var(--accent-soft); }
   .archive-banner .msg { margin: 8px 0 0; line-height: 1.6; }
   .archive-login { margin: 18px 0; }
-  .archive-login input, .archive-login .row { margin: 6px 0 10px; }
-  .archive-login .err { color: #ff6b6b; margin: 8px 0 0; }
-  .archive-identity { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
-  .login-links { display: flex; gap: 16px; margin-top: 12px; }
-  .login-links a { font-weight: 600; }
+  .archive-login label { display:block; font-weight:600; margin-top:12px; }
+  .archive-login label .req { color:#ff6b6b; margin-left:2px; }
+  .archive-login input { display:block; width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink); }
+  .archive-login input:focus { outline:none; border-color:var(--accent); }
+  .archive-login .err { color:#ff6b6b; margin:8px 0 0; }
+  .archive-login .field-err { color:#ff6b6b; font-size:12px; margin:2px 0 0; }
+  .archive-identity { color:var(--muted); font-size:13px; margin:6px 0 0; }
+  .login-links { display:flex; gap:16px; margin-top:12px; }
+  .login-links a { font-weight:600; }
 </style>
 <div class="archive-page">
   <h1><%= (typeof title !== 'undefined' && title) ? title : 'The Archive' %></h1>
 
   <% if (state === 'login-required') { %>
-    <!-- STATE: LOGIN-REQUIRED — no site session. Direct to /login. -->
     <div class="archive-banner archive-banner--login">
       <p style="margin:0 0 4px; font-weight:600;">Members only.</p>
       <p class="muted" style="margin:0;">
@@ -61,12 +61,11 @@
       </div>
     </div>
   <% } else if (state === 'prompt') { %>
-    <!-- STATE: PROMPT — logged in to the site, but no member_access row yet. -->
     <div class="archive-banner">
       <p style="margin:0 0 4px; font-weight:600;">Members only.</p>
       <p class="muted" style="margin:0;">
         This is gqsa's archive for members. Enter the password from your
-        member post and your platform username from Ko-fi / Patreon / FanSky.
+        member post and your platform username/email from Ko-fi / Patreon / FanSky.
       </p>
       <% if (siteEmail) { %>
         <p class="muted" style="margin:4px 0 0; font-size:13px;">
@@ -75,26 +74,26 @@
       <% } %>
       <form class="archive-login" id="archive-login-form" novalidate>
         <input type="hidden" name="csrf" value="<%= csrfToken %>">
-        <label>Platform username</label>
+        <label>Platform username<span class="req">*</span></label>
         <input type="text" id="archive-platform-username" name="platform_username" required
-               placeholder="e.g. yourusername" autocomplete="off"
-               style="width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink);">
-        <label>Platform email <span class="muted" style="font-weight:normal;">(optional — helps gqsa verify you)</span></label>
-        <input type="email" id="archive-platform-email" name="platform_email"
-               placeholder="e.g. you@ko-fi.com" autocomplete="off"
-               style="width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink);">
-        <label>Archive password</label>
+               placeholder="e.g. yourusername" autocomplete="off">
+        <p class="field-err" id="err-username" style="display:none;"></p>
+        <label>Platform email <span class="req">*</span> <span class="muted" style="font-weight:normal;">(the email you used to sign up on your platform)</span></label>
+        <input type="email" id="archive-platform-email" name="platform_email" required
+               placeholder="e.g. you@example.com" autocomplete="off">
+        <p class="field-err" id="err-email" style="display:none;"></p>
+        <label>Archive password<span class="req">*</span></label>
         <input type="password" id="archive-password" name="password" required
-               placeholder="••••••••" autocomplete="current-password"
-               style="width:100%; padding:10px; margin:6px 0 2px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#1a1a1a; color:var(--ink);">
-        <button type="submit" style="margin-top:8px;">Enter the archive</button>
+               placeholder="••••••••" autocomplete="current-password">
+        <p class="field-err" id="err-password" style="display:none;"></p>
+        <button type="submit" style="margin-top:12px;">Enter the archive</button>
         <p class="err" id="archive-login-err" style="display:none; margin-top:10px;"></p>
       </form>
     </div>
   <% } else if (state === 'granted') { %>
     <div class="archive-banner archive-banner--granted">
-      <p style="margin:0; font-weight:600;">You're in.</p>
-      <p class="archive-identity">Signed in as <strong><%= sessionUser %></strong><% if (siteEmail) { %> · <%= siteEmail %><% } %> — if your platform username doesn't match, say hi to gqsa in your membership platform DMs so they can verify you.</p>
+      <p style="margin:0; font-weight:600;">You're in!</p>
+      <p class="archive-identity">Signed in as <strong><%= sessionUser %></strong> · <%= siteEmail || '' %> — if your platform username and email doesn't match those used on this site, say hi to gqsa in your membership platform DMs and tell them what you used here so they can verify you. Once verified, the Exclusives below will unlock. For now, enjoy the Comic Archive!</p>
     </div>
   <% } else if (state === 'revoked') { %>
     <div class="archive-banner archive-banner--revoked">
@@ -116,21 +115,42 @@
     var csrf = '<%= csrfToken %>';
     var state = '<%= state %>';
 
-    // --- Login form (prompt state) ----------------------------------------
+    function clearFieldErrors() {
+      ['err-username', 'err-email', 'err-password'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) { el.style.display = 'none'; el.textContent = ''; }
+      });
+    }
+    function showFieldError(id, msg) {
+      var el = document.getElementById(id);
+      if (el) { el.textContent = msg; el.style.display = 'block'; }
+    }
+
+    // --- Login form (prompt state) ---
     var form = document.getElementById('archive-login-form');
     if (form) {
       form.addEventListener('submit', function (ev) {
         ev.preventDefault();
+        clearFieldErrors();
         var errEl = document.getElementById('archive-login-err');
         errEl.style.display = 'none';
+
         var username = document.getElementById('archive-platform-username').value.trim();
         var email = document.getElementById('archive-platform-email').value.trim();
         var password = document.getElementById('archive-password').value;
-        if (!username || !password) {
-          errEl.textContent = 'Enter your platform username and the password.';
+
+        // Client-side required-field check
+        var missing = [];
+        if (!username) { missing.push('username'); showFieldError('err-username', 'Required'); }
+        if (!email) { missing.push('email'); showFieldError('err-email', 'Required'); }
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showFieldError('err-email', email ? 'Enter a valid email' : 'Required'); }
+        if (!password) { missing.push('password'); showFieldError('err-password', 'Required'); }
+        if (missing.length > 0) {
+          errEl.textContent = 'Please fill all required fields.';
           errEl.style.display = 'block';
           return;
         }
+
         var btn = form.querySelector('button[type=submit]');
         btn.disabled = true;
         var formBody = new URLSearchParams();
@@ -162,7 +182,7 @@
       });
     }
 
-    // --- Archive link buttons (granted/revoked state) ---------------------
+    // --- Archive link buttons ---
     if (state === 'granted' || state === 'revoked') {
       var buttons = document.querySelectorAll('.archive-link[data-link-id]');
       var toast = null;
@@ -178,7 +198,6 @@
         document.body.appendChild(toast);
         setTimeout(function () { if (toast) { toast.remove(); toast = null; } }, 6000);
       }
-
       buttons.forEach(function (btn) {
         btn.addEventListener('click', function () {
           var archiveId = btn.getAttribute('data-archive-id');

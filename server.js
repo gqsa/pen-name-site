@@ -531,7 +531,7 @@ app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
   } catch { /* malformed hash -> treat as wrong */ }
 
   if (!passwordOk) {
-    return res.status(403).json({ state: 'denied', message: ARCHIVE_MESSAGES.denied });
+    return res.status(403).json({ state: 'denied', message: 'The password is incorrect. Please double-check it and try again, or say hi to gqsa in your membership platform DMs if you think something is wrong.' });
   }
 
   const existing = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')
