@@ -1304,7 +1304,7 @@ const B2X_ROWS = [
       db.prepare('DELETE FROM roadmap WHERE step = ?').run(s);
     }
 
-    // Add the B26 substep rows.
+    // Add the B26 substep rows + the unified work editor (29a).
     const b26Rows = [
       ['B26.0', 'Gated Archive MVP (password gate, link resolve, 3-state denial)', 1],
       ['B26.0r', 'Login-first rework (site login before password, platform username/email)', 1],
@@ -1314,9 +1314,11 @@ const B2X_ROWS = [
       ['B26.4', 'Stale detection: poll updated_at → refresh banner', 0],
       ['B26.5', 'Edge cases + polish (empty archive, image rendering, gated visual)', 0],
       ['B26.6', 'Webhook automation (Patreon / FanSky / Ko-fi toggle flips)', 0],
+      ['B27', 'Unified work editor (comic/story/media in one editor, Break/paste, import/export, Tiptap)', 0],
     ];
     const existing = new Set(
-      db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B26%'").all().map(r => r.step)
+      db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B2%' AND step NOT LIKE 'B2.%'").all().map(r => r.step)
+        .concat(db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B26%'").all().map(r => r.step))
     );
     const missing = b26Rows.filter(([step]) => !existing.has(step));
     if (missing.length) {
