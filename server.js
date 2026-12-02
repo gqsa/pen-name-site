@@ -445,6 +445,20 @@ app.get('/comic-archive', (req, res) => {
     });
   }
 
+  // Admin bypass: the owner is always in, no login required.
+  if (isAdmin(req)) {
+    const siteUser = req.session.userId ? db.prepare('SELECT username, email FROM users WHERE id = ?').get(req.session.userId) : null;
+    return res.render('archive', {
+      title: archive.title,
+      archive,
+      state: 'granted',
+      messages: ARCHIVE_MESSAGES,
+      bodyHtml: renderArchiveMarkdown(archive.markdown_body, archive.id),
+      sessionUser: req.session.username || 'gqsa',
+      siteEmail: siteUser?.email || null,
+    });
+  }
+
   // B26.0r: the gate now requires a SITE login. A visitor who is not logged
   // in sees a login-first screen (no password form).
   const siteUserId = req.session.userId || null;
@@ -502,6 +516,12 @@ app.get('/comic-archive', (req, res) => {
 app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
   const archive = getActiveArchive();
   if (!archive) return res.status(404).json({ error: 'No active archive.' });
+
+  // Admin bypass: the owner is always in.
+  if (isAdmin(req)) {
+    return res.json({ state: 'granted', message: "You're in (admin)." });
+  }
+
   if (!archive.password_hash) {
     return res.status(403).json({ state: 'denied', message: 'The archive password has not been set by gqsa yet. Please try again later, or say hi to gqsa in your membership platform DMs.' });
   }
@@ -531,7 +551,7 @@ app.post('/api/archive/login', archiveLoginLimiter, async (req, res) => {
   } catch { /* malformed hash -> treat as wrong */ }
 
   if (!passwordOk) {
-    return res.status(403).json({ state: 'denied', message: 'The password is incorrect. Please double-check it and try again, or say hi to gqsa in your membership platform DMs if you think something is wrong.' });
+    return res.status(403).json({ state: 'denied', message: 'The password is incorrect. Please double-check the member post and try again (copy-paste is legal!).' });
   }
 
   const existing = db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')
@@ -581,6 +601,11 @@ app.get('/api/archives/:id/resolve', (req, res) => {
 
   // (a) member? — B26.0r: look up by site_user_id (the row is anchored to
   //     the site account, not the self-typed platform username).
+  // Admin bypass: the owner always resolves.
+  if (isAdmin(req)) {
+    res.json({ url: link.url });
+    return;
+  }
   const siteUserId = req.session.userId || null;
   const access = siteUserId
     ? db.prepare('SELECT * FROM member_access WHERE site_user_id = ? AND archive_id = ?')

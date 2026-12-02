@@ -93,7 +93,7 @@
   <% } else if (state === 'granted') { %>
     <div class="archive-banner archive-banner--granted">
       <p style="margin:0; font-weight:600;">You're in!</p>
-      <p class="archive-identity">Signed in as <strong><%= sessionUser %></strong> · <%= siteEmail || '' %> — if your platform username and email doesn't match those used on this site, say hi to gqsa in your membership platform DMs and tell them what you used here so they can verify you. Once verified, the Exclusives below will unlock. For now, enjoy the Comic Archive!</p>
+      <p class="archive-identity">Signed in as <strong><%= sessionUser %></strong> · <%= siteEmail || '' %> — if your platform username and email doesn't match those used on this site, say hi to gqsa in your membership platform DMs and tell them what you used here so they can verify you. Once verified, the <em>Active Member</em> Exclusives below will unlock. Enjoy the Comic Archive!</p>
     </div>
   <% } else if (state === 'revoked') { %>
     <div class="archive-banner archive-banner--revoked">
