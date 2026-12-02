@@ -1609,6 +1609,7 @@ app.get('/dashboard', (req, res) => {
 
   res.render('dashboard', {
     username: req.session.username,
+    sessionUser: req.session.username,
     isMember,
     isAdmin: isAdmin(req),
     membershipStatus,
@@ -1636,6 +1637,7 @@ app.get('/settings', (req, res) => {
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(req.session.userId);
   res.render('settings', {
     username: req.session.username,
+    sessionUser: req.session.username,
     email: userRow.email || '',
     emailOn: userRow.email_notifications !== 0, // NULL/missing counts as ON
     emailRequired: EMAIL_REQUIRED,
@@ -1739,6 +1741,7 @@ function renderEjsAdmin(req, res) {
     // A3: the blast panel shows WHERE the mail is going (console log vs outbox
     // file) so the owner knows where to look after "Send".
     emailTransport: EMAIL_TRANSPORT,
+    sessionUser: req.session.username || null,
   });
 }
 
