@@ -4,7 +4,7 @@ import session from 'express-session';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, timingSafeEqual, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs'; // the bcrypt algorithm in pure JS (same hashes, no native build)
-import { readFileSync, writeFileSync, appendFileSync, rmSync, existsSync, mkdirSync } from 'node:fs'; // A3: the "file" email transport (outbox); B2.2: existsSync for the admin-frontend dist check; B2.4: mkdirSync for upload dirs
+import { readFileSync, writeFileSync, appendFileSync, rmSync, existsSync, mkdirSync, readdirSync, rmdirSync } from 'node:fs'; // A3: the "file" email transport (outbox); B2.2: existsSync for the admin-frontend dist check; B2.4: mkdirSync for upload dirs
 import multer from 'multer'; // B2.4: multipart uploads for the admin editors
 import rateLimit from 'express-rate-limit'; // B26: the rate-limit middleware (the archive password gate gets its own limiter, below)
 // A1 (env-only secrets): load .env BEFORE paypal-config.js, because ES modules
@@ -2194,6 +2194,38 @@ app.post('/api/admin/upload', (req, res) => {
     const urlPath = '/' + path.relative(publicRoot, f.path).split(path.sep).join('/');
     res.json({ success: true, file_path: urlPath, originalName: f.originalname, bytes: f.size });
   });
+});
+
+// B26.2r: delete an orphaned archive image (called by the admin editor after
+// a 60-second grace period when the image is removed from the markdown).
+// The path is a URL-style path like /uploads/images/{uuid}/{name}.
+// We only delete files under public/uploads/ to prevent path traversal.
+app.delete('/api/admin/archive-images/delete', (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Not admin' });
+  const urlPath = String(req.query.path || '');
+  if (!urlPath.startsWith('/uploads/')) {
+    return res.status(400).json({ error: 'Only /uploads/ paths may be deleted.' });
+  }
+  const filePath = path.join(publicRoot, urlPath.replace(/^\//, ''));
+  // Ensure the resolved path is still under public/uploads/ (no traversal).
+  const uploadRootResolved = path.resolve(uploadRoot);
+  const filePathResolved = path.resolve(filePath);
+  if (!filePathResolved.startsWith(uploadRootResolved + path.sep)) {
+    return res.status(400).json({ error: 'Path escapes the uploads directory.' });
+  }
+  if (!existsSync(filePathResolved)) {
+    return res.json({ success: true, deleted: false, reason: 'File already gone.' });
+  }
+  rmSync(filePathResolved);
+  // Also try to remove the parent {uuid} dir if it's now empty.
+  const parentDir = path.dirname(filePathResolved);
+  try {
+    const remaining = readdirSync(parentDir);
+    if (remaining.length === 0) {
+      rmdirSync(parentDir);
+    }
+  } catch { /* best-effort */ }
+  res.json({ success: true, deleted: true, path: urlPath });
 });
 
 // B2.4: manual JSON body parse (the house pattern — express.json is deliberately NOT
