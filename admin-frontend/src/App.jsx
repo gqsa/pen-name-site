@@ -13,9 +13,9 @@ import ArchivePasswordPanel from './ArchivePasswordPanel.jsx' // B26.0 — the a
 // POST this app ever makes sends it as the X-CSRF-Token header (the same
 // posture as the EJS fetch() calls).
 //
-// Today this is a placeholder shell: the implementation tracker (B2.3), the
-// comic / story / media editors (B2.5–B2.7) and the announcements panel
-// (B2.9) all land inside it.
+// The shell holds the implementation tracker (B2.3), the story / comic /
+// media editors (B2.6/B2.5/B2.7), the B26.0 archive gate panel, and (in B2.9)
+// the announcements panel.
 //
 // B2.5 Step 11.5a (FIFTH revision — the current one): the comic editor has
 // TWO independent deltas (topDelta + bottomDelta; height = base + both).
@@ -110,9 +110,9 @@ export default function App() {
       <div className="wrap">
         <h1>Admin — gqsa</h1>
         <p className="muted">
-          Site owner only. The implementation tracker below is the single source of
-          truth for what's built. The comic / story / media editors land in
-          B2.5–B2.7, the announcements panel in B2.9.
+          Site owner only. The implementation tracker below shows what's left to
+          do — kept in sync with progress.md (the master plan). The editors
+          (B2.5–B2.8) are already live.
         </p>
         <Tracker csrfToken={state.csrfToken} />
       </div>

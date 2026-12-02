@@ -1203,149 +1203,84 @@ const B2X_ROWS = [
     for (const [step, label, done] of C) ins.run('C', step, label, done, order++);
     console.log(`[B2] seeded implementation roadmap (${order} items)`);
   }
-  // A3: bring EXISTING roadmap tables up to date — the seed above only runs
-  // while the table is empty, so a database that predates A3 gets: (a) the
-  // refreshed A3 label + done flag (A3 is the build state as of this commit),
-  // (b) the re-scoped A4 label (the member list itself is now B10), and
-  // (c) the new B10 row. Each step is a no-op once applied (idempotent).
-  const A3_LABEL = 'Accounts & email (signup email + switch, opt-out, change/reset, member announcements)';
-  const A4_LABEL = 'Admin panel (tiers + payments; the member list itself = B10)';
-  const B10_LABEL = 'Audience page (member list: active / free / cancelled + terminate membership)';
-  const a3Row = db.prepare("SELECT label, done FROM roadmap WHERE phase = 'A' AND step = 'A3'").get();
-  if (a3Row && (a3Row.label !== A3_LABEL || !a3Row.done)) {
-    db.prepare("UPDATE roadmap SET label = ?, done = 1 WHERE phase = 'A' AND step = 'A3'").run(A3_LABEL);
-    console.log('[A3] refreshed roadmap A3 row (label + done)');
-  }
-  const a4Row = db.prepare("SELECT label FROM roadmap WHERE phase = 'A' AND step = 'A4'").get();
-  if (a4Row && a4Row.label !== A4_LABEL) {
-    db.prepare("UPDATE roadmap SET label = ? WHERE phase = 'A' AND step = 'A4'").run(A4_LABEL);
-    console.log('[A3] refreshed roadmap A4 row (label)');
-  }
-  if (!db.prepare("SELECT 1 FROM roadmap WHERE phase = 'B' AND step = 'B10'").get()) {
-    const nextOrder = db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS m FROM roadmap').get().m;
-    db.prepare("INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES ('B', 'B10', ?, 0, ?)")
-      .run(B10_LABEL, nextOrder);
-    console.log('[A3] added roadmap B10 row');
-  }
-  // B2.2: add the B2.x sub-steps to tables seeded before them (the "missing-step"
-  // pattern — the seed above only runs while the table is empty). The rows go
-  // BETWEEN B2 and B4: everything after B2 shifts down by the number of rows
-  // added. No-op once every B2.x row exists (idempotent across restarts).
-  {
-    // NOTE: SQLite LIKE has no backslash escape — 'B2.%' is "B2." + any tail
-    // (a backslash would be a literal char and match nothing).
-    const existing = new Set(
-      db.prepare("SELECT step FROM roadmap WHERE phase = 'B' AND step LIKE 'B2.%'").all().map(r => r.step)
-    );
-    const missing = B2X_ROWS.filter(([step]) => !existing.has(step));
-    if (missing.length) {
-      const b2 = db.prepare("SELECT sort_order FROM roadmap WHERE phase = 'B' AND step = 'B2'").get();
-      if (b2) {
-        db.prepare('UPDATE roadmap SET sort_order = sort_order + ? WHERE sort_order > ?')
-          .run(missing.length, b2.sort_order);
-        let order = b2.sort_order + 1;
-        const ins = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?,?,?,?,?)');
-        for (const [step, label, done] of B2X_ROWS) {
-          if (!existing.has(step)) ins.run('B', step, label, done, order++);
-        }
-        console.log(`[B2.2] added roadmap B2.x rows (${missing.length})`);
-      }
-    }
-  }
-  // B-step cleanup (2026-09-24): the old B3/B5 rows were merged into B2.5/B2.6
-  // (the editors are the React admin's B2.5–B2.7 — see progress.md). Existing
-  // tables still carry the redundant B3/B5 checkboxes — drop them. And B2.3 is
-  // DONE (the React tracker is live): the seed above marks it done for fresh
-  // tables; this flips it for tables seeded before that fix. No-ops once
-  // applied (idempotent).
-  const dropped = db.prepare("DELETE FROM roadmap WHERE phase = 'B' AND step IN ('B3', 'B5')").run();
-  if (dropped.changes) console.log(`[cleanup] dropped merged roadmap rows B3/B5 (${dropped.changes})`);
-  const b23 = db.prepare("SELECT done FROM roadmap WHERE phase = 'B' AND step = 'B2.3'").get();
-  if (b23 && !b23.done) {
-    db.prepare("UPDATE roadmap SET done = 1 WHERE phase = 'B' AND step = 'B2.3'").run();
-    console.log('[cleanup] marked roadmap B2.3 done');
-  }
-  // B6 grew to include the single-doc case (absorbed from old B5) — refresh the
-  // label on tables seeded with the short version (same pattern as the A3/A4
-  // label refreshes above).
-  const B6_LABEL = 'Story import (archive doc links → stories; + single-doc link → story body + images)';
-  const b6 = db.prepare("SELECT label FROM roadmap WHERE phase = 'B' AND step = 'B6'").get();
-  if (b6 && b6.label !== B6_LABEL) {
-    db.prepare("UPDATE roadmap SET label = ? WHERE phase = 'B' AND step = 'B6'").run(B6_LABEL);
-    console.log('[cleanup] refreshed roadmap B6 label (single-doc import added)');
-  }
-  // B2.8 re-scoped (2026-09-27): the old "Multi-editor + minimise-all" step is
-  // SUPERSEDED — each editor already has a dropdown of the created comics/stories/
-  // media + auto-save, so a WIP is just another entry in that dropdown; parallel
-  // editor instances add nothing. Its minimise intent lives on as the new B2.8
-  // (editor sections minimisable, formerly B14). Refresh the label on tables
-  // seeded with the old scope (same pattern as the B6 label refresh above) —
-  // no-ops once applied (idempotent), so no phantom open item stays in the tracker.
-  const B28_LABEL = 'Editor sections minimisable (each comic / story / media editor section collapses to a header bar)';
-  const b28 = db.prepare("SELECT label FROM roadmap WHERE phase = 'B' AND step = 'B2.8'").get();
-  if (b28 && b28.label !== B28_LABEL) {
-    db.prepare("UPDATE roadmap SET label = ? WHERE phase = 'B' AND step = 'B2.8'").run(B28_LABEL);
-    console.log('[cleanup] refreshed roadmap B2.8 label (re-scoped: multi-editor superseded → sections minimisable)');
-  }
+  // RETIRED (2026-12-02): the legacy "missing-step" + label-refresh passes that
+  // followed the seed (the A3-era A3/A4/B10 refresh, the B2.2 B2.x insert, the
+  // B3/B5 drop, the B2.3 done-mark, the B6/B2.8 label refreshes) all targeted
+  // the OLD full-roadmap table. The rebuild below now OWNS the tracker's
+  // contents — it defines exactly which rows exist (the remaining work in
+  // progress.md), their labels, and their order — so those passes would only
+  // fight it (re-labelling A4/B6, re-adding B2.x rows on every boot). The seed
+  // above still runs on fresh tables, and the rebuild reconciles that seed to
+  // the same remaining-work rows.
   // Retire the old per-reader "learning progress" table (no longer used).
   db.exec('DROP TABLE IF EXISTS progress;');
 
-  // B26.0r (2026-12-02): refresh the roadmap to show ONLY what's left to do.
-  // Mark completed items done, add the B26 substep rows, and drop items that
-  // are superseded, absorbed, or deferred.
+  // B26.0r (2026-12-02) → owner-directed rebuild: the tracker shows ONLY
+  // what's left to do, straight from progress.md (the master plan), in its
+  // recommended order (progress.md §6).
+  // "Phase B round 2" is the owner's name for the unified "work" editor — a
+  // round of the WHOLE B phase that absorbs B11/B19/B20, NOT a numbered
+  // sub-step; B22/B23 are the Phase C feature steps (their IDs kept the B
+  // prefix in the 2026-10-07 phase re-org).
   {
-    const markDone = (step) => db.prepare('UPDATE roadmap SET done = 1 WHERE step = ?').run(step);
-
-    // Completed (absorbed into Phase B round 2 or shipped):
-    for (const s of ['A4', 'B2.7', 'B2.8', 'B2.9', 'B4', 'B6', 'B11', 'B15', 'B16', 'B19', 'B20', 'C1']) markDone(s);
-
-    // Superseded / absorbed — drop from the tracker:
-    for (const s of ['B2.10', 'B9', 'B21', 'B25']) {
-      db.prepare('DELETE FROM roadmap WHERE step = ?').run(s);
-    }
-
-    // Add the B26 substep rows + the unified work editor (29a).
-    const b26Rows = [
-      ['B26.0', 'Gated Archive MVP (password gate, link resolve, 3-state denial)', 1],
-      ['B26.0r', 'Login-first rework (site login before password, platform username/email)', 1],
-      ['B26.1', 'Admin: Members panel (add/remove users, flip base + exclusive toggles)', 0],
-      ['B26.2', 'Admin: Archive editor (markdown textarea + live preview + Update)', 0],
-      ['B26.3', 'Admin toolbar: access-request flag + stats', 0],
-      ['B26.4', 'Stale detection: poll updated_at → refresh banner', 0],
-      ['B26.5', 'Edge cases + polish (empty archive, image rendering, gated visual)', 0],
-      ['B26.6', 'Webhook automation (Patreon / FanSky / Ko-fi toggle flips)', 0],
-      ['B27', 'Unified work editor (comic/story/media in one editor, Break/paste, import/export, Tiptap)', 0],
+    const REMAINING = [
+      ['A', 'A4', 'Admin panel: tiers + payments (tier CRUD + payments overview + hand-toggle membership; lands before B7)'],
+      ['B', 'B2.9', 'Member announcements in React + retire the EJS admin page'],
+      ['B', 'B4', 'Comic editor: marquee / crop selection (drag a rectangle over a page)'],
+      ['B', 'B15', 'Zoom/fit preview (double-click a page → front + centre, fitted)'],
+      ['B', 'B6', 'Story archive import (archive doc links → stories; the single-doc case; pull images)'],
+      ['B', 'B7', 'Story tier-gating (inline highlights → per-tier blur + theme-red border)'],
+      ['B', 'B16', 'Horizontal-scroll comic (landscape pages read horizontally; the B8 reader half)'],
+      ['B', 'Phase B round 2', 'The unified "work" editor — comic | story | media in ONE editor (text in one place, Break/copy/paste, import/export, Tiptap rich text; absorbs B11/B19/B20)'],
+      ['B', 'B26.1', 'Gated Archive: admin Members panel (add/remove users, flip access toggles, delete accounts)'],
+      ['B', 'B26.2', 'Gated Archive: admin Archive editor (markdown textarea + live preview + Update)'],
+      ['B', 'B26.3', 'Gated Archive: admin toolbar (new signups, total members, pending access requests)'],
+      ['B', 'B26.4', 'Gated Archive: stale detection (poll updated_at → refresh banner)'],
+      ['B', 'B26.5', 'Gated Archive: edge cases + polish (revoked access, empty archive, image rendering)'],
+      ['B', 'B26.6', 'Gated Archive: webhook automation (Patreon / FanSky / Ko-fi toggle flips)'],
+      ['B', 'B8', 'Public display + member gating (reader, story pages, gallery; enforces is_member + tier)'],
+      ['B', 'B10', 'Audience page (member list: active / free / cancelled + terminate membership)'],
+      ['B', 'B12', 'Form creator (custom forms + mandatory fields; readers submit; admin notified)'],
+      ['B', 'B13', 'File manager (upload inventory + orphan cleanup)'],
+      ['B', 'B21', 'Better comic selector + richer comic creation metadata'],
+      ['B', 'B25', 'Internal copy/cut/paste (in-app buffer + OS clipboard)'],
+      ['C', 'B22', 'Audio in works (theme song, per-section songs, audiobook mode)'],
+      ['C', 'B23', 'Video features (hover clip + bubble timing)'],
     ];
-    const existing = new Set(
-      db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B2%' AND step NOT LIKE 'B2.%'").all().map(r => r.step)
-        .concat(db.prepare("SELECT step FROM roadmap WHERE step LIKE 'B26%'").all().map(r => r.step))
-    );
-    const missing = b26Rows.filter(([step]) => !existing.has(step));
-    if (missing.length) {
-      const maxOrder = db.prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 AS m FROM roadmap WHERE phase = 'B'").get().m;
-      const ins = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, ?, ?)');
-      let order = maxOrder;
-      for (const [step, label, done] of missing) {
-        ins.run('B', step, label, done, order++);
+
+    // One-shot repair: a table carrying "B27"/"C2"/"C3" holds the earlier
+    // wrong pass — it marked A4/B2.9/B4/B6/B15/B16 done (progress.md has all
+    // six ⬜) and mislabelled the unified work editor as B27 and the
+    // audio/video steps as C2/C3 (they are "Phase B round 2", B22, B23).
+    // Rebuild the whole table — that also clears the wrong done-marks.
+    const broken = db.prepare("SELECT COUNT(*) c FROM roadmap WHERE step IN ('B27','C2','C3')").get().c > 0;
+
+    if (broken) {
+      const before = db.prepare('SELECT COUNT(*) c FROM roadmap').get().c;
+      db.prepare('DELETE FROM roadmap').run();
+      const ins = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, 0, ?)');
+      REMAINING.forEach(([phase, step, label], i) => ins.run(phase, step, label, i));
+      console.log(`[roadmap] repaired the tracker: dropped ${before} wrong rows, re-seeded ${REMAINING.length} remaining rows from progress.md`);
+    } else {
+      // Steady state: reconcile — add any missing remaining row (pending),
+      // drop rows that are no longer remaining, refresh labels + order.
+      // An owner's checked-off (done) flags are ALWAYS preserved here.
+      const keep = new Set(REMAINING.map(([phase, step]) => phase + '/' + step));
+      const existing = db.prepare('SELECT id, phase, step, label FROM roadmap').all();
+      const stale = existing.filter(r => !keep.has(r.phase + '/' + r.step));
+      for (const r of stale) db.prepare('DELETE FROM roadmap WHERE id = ?').run(r.id);
+      const have = new Map(existing.filter(r => keep.has(r.phase + '/' + r.step)).map(r => [r.phase + '/' + r.step, r]));
+      const ins = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, 0, ?)');
+      const upd = db.prepare('UPDATE roadmap SET label = ?, sort_order = ? WHERE id = ?');
+      let order = 0;
+      for (const [phase, step, label] of REMAINING) {
+        const row = have.get(phase + '/' + step);
+        if (row) upd.run(label, order, row.id);
+        else ins.run(phase, step, label, order);
+        order += 1;
       }
-      console.log(`[B26] added ${missing.length} roadmap rows`);
-    }
-
-    // Phase C rows (the remaining feature work):
-    const cRows = [
-      ['C2', 'Audio in works (theme song, per-section songs, audiobook mode)', 0],
-      ['C3', 'Video features (hover clip + bubble timing)', 0],
-    ];
-    const existingC = new Set(
-      db.prepare("SELECT step FROM roadmap WHERE phase = 'C'").all().map(r => r.step)
-    );
-    const missingC = cRows.filter(([step]) => !existingC.has(step));
-    if (missingC.length) {
-      const maxOrderC = db.prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 AS m FROM roadmap WHERE phase = 'C'").get().m;
-      const insC = db.prepare('INSERT INTO roadmap (phase, step, label, done, sort_order) VALUES (?, ?, ?, ?, ?)');
-      let orderC = maxOrderC;
-      for (const [step, label, done] of missingC) {
-        insC.run('C', step, label, done, orderC++);
+      if (stale.length || have.size !== REMAINING.length) {
+        console.log(`[roadmap] tracker reconciled with progress.md (${stale.length} dropped, ${REMAINING.length - have.size} added)`);
       }
     }
   }
